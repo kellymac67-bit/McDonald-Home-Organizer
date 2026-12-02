@@ -66,6 +66,12 @@ Lights tab → **⏲ Timer** on any room (e.g. Tree House) → pick 15 min … 4
 which lights/switches. The bridge keeps the timer in `/data/off_timers.json` (survives a restart), turns those devices off
 when it ends, and lists active timers in `ha_bridge_status.timers` so the app shows a countdown with **Change** / **Cancel**.
 
+### Watt Check (1.0.4+)
+**More → Watt Check** measures one device from Sense's whole-house reading: the house is read for a few
+seconds, you switch the device on, then off, and the app shows the jump in watts and what it costs.
+While a check runs the bridge asks Sense for a fresh reading every 2 seconds and lists them in
+`ha_bridge_status.watt` (needs `supabase/015_watt_check.sql`). A check stops on its own after 5 minutes.
+
 ### One-time on & off (1.0.3+)
 The room **⏲ Timer** also has **On & off at… (one time)**: pick a turn-on and a turn-off time (e.g. Tree House on 6:00 PM,
 off 10:30 PM). The bridge turns them on at the first time, off at the second, then forgets the timer.

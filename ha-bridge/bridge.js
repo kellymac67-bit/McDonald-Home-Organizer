@@ -8,7 +8,7 @@ import net from 'node:net';
 import WebSocket from 'ws';
 import { createClient } from '@supabase/supabase-js';
 
-const VERSION = '1.0.3';
+const VERSION = '1.0.4';
 const opts = JSON.parse(fs.readFileSync(process.env.OPTIONS_FILE || '/data/options.json', 'utf8'));
 // The add-on's Home Assistant token: in the environment, or (under s6-overlay) in its container-environment file
 const readFile = f => { try { return fs.readFileSync(f, 'utf8').trim(); } catch { return ''; } };
@@ -331,6 +331,7 @@ function onHaEvent(ev) {
   row.state = new_state.state;
   row.attributes = pickAttrs(new_state);
   row.last_changed = new_state.last_changed;
+  if (watt && entity_id === watt.entity) wattSample(new_state);
   if (row.platform === 'sense' || row.platform === 'solaredge_modbus') { senseDirty.add(entity_id); return; }   // Sense changes every few seconds — send every 30 s
   dirty.add(entity_id);
 }
@@ -436,6 +437,45 @@ async function snapshotRound() {
   }
 }
 
+// ---------------------------------------------------------------- Watt Check
+// While someone runs Watt Check in the app, every new Sense whole-house reading is listed in
+// ha_bridge_status.watt (instead of every 30 s), and Sense is asked for a fresh reading every 2 s.
+// A check lasts at most 5 minutes; the app asks again for each step.
+let watt = null, wattTimer = null, wattSent = 0;
+function startWatt(entity) {
+  if (!watt || watt.entity !== entity) {
+    watt = { entity, started: new Date().toISOString(), samples: [] }; log('Watt Check started');
+    const cur = catalog.get(entity); if (cur) wattSample({ state: cur.state, last_updated: new Date().toISOString(), attributes: cur.attributes });
+  }
+  watt.until = Date.now() + 5 * 60e3; watt.changed = true;
+  if (!wattTimer) wattTimer = setInterval(wattTick, 1000);
+}
+function wattSample(st) {
+  let w = parseFloat(st.state); if (isNaN(w)) return;
+  if (/kw/i.test(st.attributes?.unit_of_measurement || '')) w *= 1000;
+  watt.samples.push([Date.parse(st.last_updated || st.last_changed) || Date.now(), Math.round(w * 10) / 10]);
+  if (watt.samples.length > 400) watt.samples.splice(0, watt.samples.length - 400);
+  watt.changed = true;
+}
+let wattAsk = 0;
+async function wattTick() {
+  if (!watt) return;
+  if (Date.now() > watt.until) return stopWatt('timed out');
+  if (haReady && Date.now() - wattAsk >= 2000) { wattAsk = Date.now();
+    haCall({ type: 'call_service', domain: 'homeassistant', service: 'update_entity', target: { entity_id: watt.entity } }).catch(() => {}); }
+  if (watt.changed && Date.now() - wattSent >= 900) { watt.changed = false; wattSent = Date.now(); await sendWatt(); }
+}
+async function sendWatt(done) {
+  const w = watt ? { entity: watt.entity, started: watt.started, until: new Date(watt.until).toISOString(), now: Date.now(), samples: watt.samples, ...(done ? { done } : {}) } : null;
+  const r = await sb.from('ha_bridge_status').update({ watt: w }).eq('id', 1);
+  if (r.error && !/watt/.test(r.error.message)) log('Watt Check:', r.error.message);
+}
+async function stopWatt(why) {
+  if (!watt) return;
+  clearInterval(wattTimer); wattTimer = null;
+  await sendWatt(why); watt = null; log(`Watt Check ${why}`);
+}
+
 // ---------------------------------------------------------------- Commands from the app
 let polling = false;
 async function pollCommands() {
@@ -464,6 +504,9 @@ async function pollCommands() {
           if (c.payload?.live === 'stop') liveUntil.delete(c.entity_id);
           else if (c.payload?.live) startLiveFrames(c.entity_id);
           else await takeSnapshot(c.entity_id, 'request');
+        } else if (c.action === 'watt_check') {
+          if (row.platform !== 'sense' || row.kind !== 'sensor') throw new Error('Not the Sense power reading');
+          if (c.payload?.mode === 'stop') stopWatt('stopped'); else startWatt(c.entity_id);
         } else if (c.action === 'open' || c.action === 'close') {
           if (row.kind !== 'cover') throw new Error('Not a garage door');
           await haCall({ type: 'call_service', domain: 'cover', service: c.action === 'open' ? 'open_cover' : 'close_cover', target: { entity_id: c.entity_id } });

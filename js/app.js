@@ -2,7 +2,7 @@
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2';
 import { SUPABASE_URL, SUPABASE_KEY, PUBLIC_URL } from './config.js';
 
-const VERSION = '2.16.2';
+const VERSION = '2.17.0';
 const recoveryLink = /type=recovery/.test(location.hash);
 const configured = /^https:\/\//.test(SUPABASE_URL) && SUPABASE_KEY && !SUPABASE_KEY.startsWith('PASTE');
 const sb = configured ? createClient(SUPABASE_URL, SUPABASE_KEY, {
@@ -173,7 +173,7 @@ const routes = [
   [/^\/b\/([^/]+)$/, viewBox], [/^\/loc\/([^/]+)$/, viewLoc],
   [/^\/places$/, viewPlaces], [/^\/scan$/, viewScan], [/^\/new$/, viewNewBox], [/^\/new-place$/, viewNewLoc],
   [/^\/devices$/, viewDeviceAdmin],
-  [/^\/routines$/, viewRoutines], [/^\/energy$/, viewEnergy], [/^\/sprinklers$/, viewSprinklers], [/^\/alerts$/, viewAlerts], [/^\/tesla$/, viewTesla], [/^\/activity$/, viewActivity], [/^\/routine\/([^/]+)\/edit$/, viewRoutineEdit], [/^\/routine\/([^/]+)$/, viewRoutine],
+  [/^\/routines$/, viewRoutines], [/^\/energy$/, viewEnergy], [/^\/watt$/, viewWattCheck], [/^\/sprinklers$/, viewSprinklers], [/^\/alerts$/, viewAlerts], [/^\/tesla$/, viewTesla], [/^\/activity$/, viewActivity], [/^\/routine\/([^/]+)\/edit$/, viewRoutineEdit], [/^\/routine\/([^/]+)$/, viewRoutine],
   [/^\/more$/, viewMore], [/^\/labels$/, viewLabels], [/^\/categories$/, viewCats], [/^\/family$/, viewFamily],
 ];
 function render() {
@@ -1431,6 +1431,160 @@ function viewEnergy() {
   draw(); S.cleanup = pollDevices(draw, 30000);
 }
 
+// ---- Watt Check: measure one device from Sense's whole-house reading ----
+// The house is read for a few seconds, the device goes on, then off. The jump up and the drop back
+// should match; if they don't, something else in the house changed during the test and we say so.
+const WATT_CATS = [
+  { k: 'light', label: '💡 Light(s)', hrs: 5 }, { k: 'heater', label: '🔥 Space heater', hrs: 6 }, { k: 'fan', label: '🌀 Fan', hrs: 8 },
+  { k: 'tv', label: '📺 TV / electronics', hrs: 4 }, { k: 'kitchen', label: '🍞 Toaster / kitchen', hrs: 0.25 }, { k: 'hair', label: '💨 Hair dryer', hrs: 0.25 },
+  { k: 'tool', label: '🛠️ Power tool', hrs: 0.5 }, { k: 'vacuum', label: '🧹 Vacuum', hrs: 0.25 }, { k: 'other', label: '❓ Something else', hrs: 1 },
+];
+const wattCat = k => WATT_CATS.find(c => c.k === k) || WATT_CATS[WATT_CATS.length - 1];
+function wattRate() { try { const v = parseFloat(localStorage.getItem('wattRate')); return v > 0 && v < 2 ? v : 0.20; } catch { return 0.20; } }
+const wattMonth = (w, hrs) => w / 1000 * hrs * 30.4 * wattRate();
+const money = v => v < 1 ? `${Math.max(0, Math.round(v * 100))}¢` : `$${v.toFixed(v < 100 ? 2 : 0)}`;
+const median = a => { const s = [...a].sort((x, y) => x - y), m = s.length >> 1; return s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2; };
+const verAtLeast = (v, min) => { const a = String(v || '0').split('.').map(Number), b = min.split('.').map(Number); for (let i = 0; i < 3; i++) { if ((a[i] || 0) !== b[i]) return (a[i] || 0) > b[i]; } return true; };
+function senseMain() { const m = energyState()?.main; return m && m.platform === 'sense' ? m : null; }
+
+function viewWattCheck() {
+  header('Watt Check', { backBtn: true }); tabs('more');
+  view().innerHTML = '<div id="wv" style="display:flex;flex-direction:column;gap:14px"></div>';
+  const main = senseMain();
+  const el = () => $('#wv');
+  if (!main) { el().innerHTML = '<div class="card muted">Watt Check uses the Sense energy monitor, and Sense isn\'t in the app yet.</div>'; return; }
+  if (!canControl()) { el().innerHTML = '<div class="card muted">Ask an admin to turn on <b>Use switches</b> for you (More → Family members) to run Watt Check.</div>'; return; }
+
+  const W = { step: 'pick', cat: null, name: '', hrs: null, phase: null, phaseAt: 0, levels: {}, spread: {}, samples: [], offset: null, firstNow: null, live: false, err: '' };
+  let poll = null, saved = null;
+  const PHASE = { base: { settle: 0, min: 10e3 }, on: { settle: 2500, min: 12e3 }, off: { settle: 2500, min: 12e3 } };
+
+  const send = mode => sb.from('ha_commands').insert({ entity_id: main.entity_id, action: 'watt_check', payload: { mode } }).then(({ error }) => { if (error) throw error; });
+  const qualifying = () => W.offset == null ? [] : W.samples.filter(([t]) => t + W.offset >= W.phaseAt + PHASE[W.phase].settle).map(s => s[1]);
+  const gap = () => { const s = W.samples.slice(-12); if (s.length < 3) return null; const d = []; for (let i = 1; i < s.length; i++) d.push(s[i][0] - s[i - 1][0]); return Math.round(median(d) / 1000); };
+
+  async function pull() {
+    if (!W.phase || document.visibilityState !== 'visible') return;
+    const { data, error } = await sb.from('ha_bridge_status').select('watt').eq('id', 1).maybeSingle();
+    if (error) { if (/watt/.test(error.message)) stop('The database isn\'t set up for Watt Check yet — run supabase/015_watt_check.sql in Supabase.'); return; }
+    const w = data?.watt;
+    if (!w || w.entity !== main.entity_id) return;
+    if (W.firstNow == null) { W.firstNow = w.now; return; }       // skip whatever was left from an earlier check
+    if (w.now === W.firstNow && !W.live) return;
+    W.live = true;
+    if (w.done) { if (w.done === 'timed out') send('start').catch(() => {}); return; }
+    const off = Date.now() - w.now; W.offset = W.offset == null ? off : Math.min(W.offset, off);
+    W.samples = w.samples || [];
+  }
+  function tick() {
+    if (!W.phase) return;
+    const q = qualifying(), el2 = Date.now() - W.phaseAt;
+    const done = (q.length >= 3 && el2 >= PHASE[W.phase].min) || (q.length >= 2 && el2 >= 60e3);
+    if (done) {
+      W.levels[W.phase] = median(q); W.spread[W.phase] = Math.max(...q) - Math.min(...q);
+      const was = W.phase; W.phase = null;
+      W.step = was === 'base' ? 'turnon' : was === 'on' ? 'turnoff' : 'result';
+      if (W.step === 'result') { send('stop').catch(() => {}); clearInterval(poll); poll = null; }
+    } else if (el2 > 150e3) {
+      return stop(W.live ? 'Sense isn\'t sending new readings fast enough right now. Try again in a few minutes.'
+        : 'No answer from the house. Make sure the McDonald Home Bridge is updated to 1.0.4 and running.');
+    }
+    draw();
+  }
+  function startPhase(p) {
+    W.phase = p; W.phaseAt = Date.now(); W.step = p;
+    send('start').catch(e => stop(/check constraint|watt_check|Unknown/i.test(e.message) ? 'The database isn\'t set up for Watt Check yet — run supabase/015_watt_check.sql in Supabase.' : e.message));
+    if (!poll) poll = setInterval(() => pull().catch(() => {}).finally(tick), 1000);
+    draw();
+  }
+  function stop(msg) {
+    if (W.phase || W.step !== 'pick') send('stop').catch(() => {});
+    clearInterval(poll); poll = null; W.phase = null; W.err = msg || ''; W.step = 'pick'; W.levels = {}; W.firstNow = null; W.live = false; W.samples = [];
+    draw();
+  }
+  S.cleanup = () => { if (poll || W.phase) send('stop').catch(() => {}); clearInterval(poll); poll = null; W.phase = null; };
+
+  function result() {
+    const { base, on, off } = W.levels;
+    const up = on - base, down = on - off, avg = (up + down) / 2;
+    const noise = Math.max(W.spread.base || 0, W.spread.on || 0, W.spread.off || 0);
+    const tol = Math.max(25, 0.2 * Math.max(Math.abs(up), Math.abs(down)), noise);
+    if (up < 10 && down < 10) return { kind: 'small', up, down };
+    if (up > 0 && down > 0 && Math.abs(up - down) <= tol) return { kind: 'good', w: avg, up, down, rough: noise > 0.3 * avg };
+    return { kind: 'mismatch', up, down, guess: Math.min(...[up, down].filter(v => v > 0)) };
+  }
+
+  async function loadSaved() {
+    const { data, error } = await sb.from('watt_checks').select('*').order('at', { ascending: false }).limit(50);
+    saved = error ? [] : data; if (W.step === 'pick') draw();
+  }
+
+  const big = (n, sub) => `<div class="card whero"><div class="wbig">${esc(n)}</div><div class="grow">${sub}</div></div>`;
+  const nowW = () => W.samples.length ? kw(W.samples[W.samples.length - 1][1]) : kw(watts(main));
+  const progress = () => { const q = W.offset == null ? 0 : qualifying().length; const g = gap();
+    return `<div class="small muted">${W.live ? `Reading ${Math.min(q, 3)} of 3${g ? ` · Sense sends one about every ${g} s` : ''}` : 'Waking up the house…'}</div>`; };
+  const cancelBtn = '<button class="btn" id="wCancel">Cancel</button>';
+
+  function draw() {
+    const box = el(); if (!box) return;
+    const c = W.cat && wattCat(W.cat), label = W.name || c?.label.replace(/^\S+\s/, '') || 'the device';
+    if (W.step === 'pick') {
+      const old = S.bridge?.version && !verAtLeast(S.bridge.version, '1.0.4');
+      box.innerHTML = `${W.err ? `<div class="card" style="border-color:#d9822b"><b>That didn't work.</b> ${esc(W.err)}</div>` : ''}
+        ${old ? `<div class="card" style="border-color:#d9822b">Update the McDonald Home Bridge to 1.0.4 first (Home Assistant → Settings → Apps → McDonald Home Bridge → Update).</div>` : ''}
+        <div class="card"><h2>What are you checking?</h2>
+          <div class="chips" style="flex-wrap:wrap">${WATT_CATS.map(x => `<button type="button" class="chip" data-wc="${x.k}" aria-pressed="${W.cat === x.k}">${esc(x.label)}</button>`).join('')}</div>
+          <label class="f" style="margin-top:10px">Name (optional)<input id="wName" placeholder="e.g. Shop lights" value="${esc(W.name)}" autocomplete="off"></label>
+          <button class="btn primary" id="wStart" style="margin-top:12px;width:100%" ${W.cat ? '' : 'disabled'}>Start</button></div>
+        <div class="card small muted">Best for things you can switch on and off by hand: lights, heaters, fans, tools. Fridges, freezers, the boiler, the Tesla charger and anything that cycles on its own won't measure well — and if one of them kicks on during the test, the app will tell you to try again. The shop subpanel isn't on Sense, so things out there won't show up.</div>
+        ${saved == null ? '' : saved.length ? `<section class="hsec"><div class="lab">Saved checks</div><div class="card" style="padding:2px 14px"><div class="list">${saved.map(r => `<div class="devrow"><div class="grow"><div class="nm">${esc(r.name || r.category)}</div><div class="small muted">${esc(r.name ? r.category + ' · ' : '')}${r.hours_per_day ? `${esc(String(r.hours_per_day))} h/day ≈ ${esc(money(wattMonth(r.watts, r.hours_per_day)))}/month · ` : ''}${esc(relTime(r.at))}</div></div><span class="val">${esc(kw(r.watts))}</span><button class="btn sm" data-wdel="${r.id}" aria-label="Delete">✕</button></div>`).join('')}</div></div></section>` : ''}
+        <div class="card"><label class="f">Electric rate ($ per kWh)<input id="wRate" type="number" step="0.01" min="0.01" max="1.99" inputmode="decimal" value="${wattRate().toFixed(2)}"></label><div class="small muted">Used for the cost estimates. Your PGE bill shows the rate per kWh.</div></div>`;
+      box.querySelectorAll('[data-wc]').forEach(b => b.onclick = () => { W.cat = b.dataset.wc; W.name = $('#wName').value.trim(); W.err = ''; draw(); });
+      $('#wName').oninput = e => { W.name = e.target.value.trim(); };
+      $('#wRate').onchange = e => { const v = parseFloat(e.target.value); if (v > 0 && v < 2) { try { localStorage.setItem('wattRate', String(v)); } catch {} draw(); } };
+      $('#wStart').onclick = () => { W.err = ''; W.levels = {}; W.samples = []; W.firstNow = null; W.live = false; W.offset = null; startPhase('base'); };
+      box.querySelectorAll('[data-wdel]').forEach(b => b.onclick = async () => { if (!confirm('Delete this saved check?')) return; await run(sb.from('watt_checks').delete().eq('id', b.dataset.wdel)); saved = saved.filter(r => String(r.id) !== b.dataset.wdel); draw(); });
+    } else if (W.step === 'base') {
+      box.innerHTML = big(nowW(), `<b>Measuring the house…</b><div>Leave ${esc(label)} <b>off</b> for now.</div>${progress()}`) + cancelBtn;
+    } else if (W.step === 'turnon') {
+      box.innerHTML = big('ON', `<b>Turn ${esc(label)} on now.</b><div>Then tap the button.</div><div class="small muted">House was using ${esc(kw(W.levels.base))}</div>`)
+        + `<button class="btn primary" id="wNext" style="width:100%;min-height:56px;font-size:18px">It's on</button>${cancelBtn}`;
+    } else if (W.step === 'on') {
+      box.innerHTML = big(nowW(), `<b>Measuring…</b><div>Leave it <b>on</b>.</div>${progress()}`) + cancelBtn;
+    } else if (W.step === 'turnoff') {
+      box.innerHTML = big('OFF', `<b>Now turn ${esc(label)} off.</b><div>Then tap the button.</div><div class="small muted">With it on: ${esc(kw(W.levels.on))}</div>`)
+        + `<button class="btn primary" id="wNext" style="width:100%;min-height:56px;font-size:18px">It's off</button>${cancelBtn}`;
+    } else if (W.step === 'off') {
+      box.innerHTML = big(nowW(), `<b>Measuring…</b><div>Leave it <b>off</b>.</div>${progress()}`) + cancelBtn;
+    } else if (W.step === 'result') {
+      const r = result(), hrs = W.hrs ?? c.hrs;
+      const nums = `<div class="small muted">House: ${esc(kw(W.levels.base))} → ${esc(kw(W.levels.on))} with it on → ${esc(kw(W.levels.off))} off again</div>`;
+      const cost = w => `<div class="card"><label class="f">Hours a day it's on<input id="wHrs" type="number" step="0.25" min="0" max="24" inputmode="decimal" value="${hrs}"></label>
+        <div style="margin-top:8px"><b>${esc(money(wattMonth(w, hrs)))}</b> a month · ${esc(money(wattMonth(w, hrs) * 12))} a year <span class="small muted">at $${wattRate().toFixed(2)}/kWh</span></div></div>`;
+      if (r.kind === 'good') box.innerHTML = big(kw(r.w), `<b>${esc(label)}</b><div>${r.rough ? 'Rough reading — the house was a little busy.' : 'Up and back down matched.'}</div>${nums}`)
+        + cost(r.w) + `<div class="row"><button class="btn primary" id="wSave">Save</button><button class="btn" id="wAgain">Check another</button></div>`;
+      else if (r.kind === 'small') box.innerHTML = big('< 10 W', `<b>Too small to see</b><div>Sense couldn't pick it out of the whole house. A Kasa plug with energy monitoring would measure it exactly.</div>${nums}`)
+        + `<button class="btn" id="wAgain">Check another</button>`;
+      else box.innerHTML = `<div class="card" style="border-color:#d9822b"><b>Something else in the house changed during the test.</b>
+          <div>Going on it jumped ${esc(kw(r.up))}; going off it dropped ${esc(kw(r.down))}. Those should match.</div>${nums}
+          <div class="small muted" style="margin-top:6px">Probably the freezer, boiler pump or another device cycling. Try again${r.guess > 0 ? ` — or save the lower number (${esc(kw(r.guess))}) as a rough guess` : ''}.</div></div>
+        <div class="row"><button class="btn primary" id="wRetry">Try again</button>${r.guess > 0 ? '<button class="btn" id="wSave">Save rough guess</button>' : ''}<button class="btn" id="wAgain">Check another</button></div>`;
+      const h = $('#wHrs'); if (h) h.onchange = () => { const v = parseFloat(h.value); if (v >= 0 && v <= 24) { W.hrs = v; draw(); } };
+      const sv = $('#wSave'); if (sv) sv.onclick = async () => {
+        const w = r.kind === 'good' ? r.w : r.guess;
+        try { await run(sb.from('watt_checks').insert({ category: c.label.replace(/^\S+\s/, ''), name: W.name, watts: Math.round(w), hours_per_day: W.hrs ?? c.hrs })); }
+        catch { return; }
+        toast('Saved'); W.step = 'pick'; W.hrs = null; loadSaved(); draw();
+      };
+      const rt = $('#wRetry'); if (rt) rt.onclick = () => { W.levels = {}; W.samples = []; W.firstNow = null; W.live = false; W.offset = null; startPhase('base'); };
+      const ag = $('#wAgain'); if (ag) ag.onclick = () => { W.step = 'pick'; W.cat = null; W.name = ''; W.hrs = null; draw(); };
+    }
+    const nx = $('#wNext'); if (nx) nx.onclick = () => startPhase(W.step === 'turnon' ? 'on' : 'off');
+    const cn = $('#wCancel'); if (cn) cn.onclick = () => stop();
+  }
+  draw(); loadSaved();
+}
+
 // ---- Alert settings (on/off helpers like "Boiler alerts" and "Solar alerts") ----
 function viewAlerts() {
   header('Alert settings', { backBtn: true }); tabs('more');
@@ -2521,6 +2675,7 @@ function viewMore() {
       <a class="locrow" href="/edit-home"><span class="nm">Edit my Home screen</span><span class="muted">›</span></a>
       <a class="locrow" href="/weather?from=more"><span class="nm">🌤️ Weather</span><span class="muted">${(() => { const ot = outdoorTemp(); return ot ? esc(devValue(ot).text) + ' outside' : 'not connected yet'; })()} ›</span></a>
       <a class="locrow" href="/energy"><span class="nm">⚡ Energy &amp; solar</span><span class="muted">${(() => { const e = energyState(); return e?.main ? esc(kw(watts(e.main))) + (e.solar ? ' · ☀️ ' + esc(kw(watts(e.solar))) : '') : 'not connected yet'; })()} ›</span></a>
+      ${senseMain() && canControl() ? '<a class="locrow" href="/watt"><span class="nm">🔌 Watt Check</span><span class="muted">measure a device ›</span></a>' : ''}
       <a class="locrow" href="/activity"><span class="nm">Activity log</span><span class="muted">›</span></a>
       ${settingSwitches().length ? `<a class="locrow" href="/alerts"><span class="nm">🔔 Alert settings</span><span class="muted">${settingSwitches().filter(d => d.state === 'on').length} of ${settingSwitches().length} on ›</span></a>` : ''}
       ${shownDevices().some(isSprinkler) ? '<a class="locrow" href="/sprinklers"><span class="nm">💧 Sprinklers</span><span class="muted">›</span></a>' : ''}
