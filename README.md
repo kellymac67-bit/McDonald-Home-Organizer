@@ -106,6 +106,12 @@ Run `supabase/013_history_activity.sql`, then update the bridge to 0.7.0.
 ## Generator (Generac Mobile Link)
 Install **Generac** from Settings → Marketplace (`binarydev/ha-generac`), sign in with your Mobile Link account and give the generator an area. With bridge 0.8.0 the app shows a **Generator** card in At a glance with its status, battery voltage and any warnings, and tapping it gives more detail. The bridge also saves the automation "Alert: Generator" in Home Assistant, which sends phone alerts when it runs for 2+ minutes (power out), when it stops and goes back to Ready, on warnings or alarms, and when the battery stays under 12.2 V for 30 minutes. This is unofficial: Generac could change their system and break it until the add-on is updated.
 
+## Chicken Heat
+More → **Chicken Heat** (admins) sets when the heat lamp comes on and goes off: *Turn on below* / *Turn off above* (at least 3° apart), optional hours (the lamp is switched off outside them), or automatic control off (lamp by hand only). The bridge writes it into Home Assistant as the **Chicken Heat by coop temperature** automation, which runs on the Pi even without internet and re-checks every 15 minutes.
+1. Run `supabase/016_heat_control.sql`.
+2. Update the bridge to 1.0.5. The first time, it copies the temperatures already set in Home Assistant into the app.
+From then on, change it in the app, not in Home Assistant.
+
 ## Watt Check (trial)
 More → **Watt Check** measures one device from Sense's whole-house reading: pick what it is, let the app read the house, switch the device on, then off. The jump up and the drop back should match; if something else (freezer, boiler pump) changed during the test, it says so and asks you to try again. Results show watts and a monthly cost, and can be saved.
 1. Run `supabase/015_watt_check.sql`.

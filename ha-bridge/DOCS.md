@@ -66,6 +66,11 @@ Lights tab → **⏲ Timer** on any room (e.g. Tree House) → pick 15 min … 4
 which lights/switches. The bridge keeps the timer in `/data/off_timers.json` (survives a restart), turns those devices off
 when it ends, and lists active timers in `ha_bridge_status.timers` so the app shows a countdown with **Change** / **Cancel**.
 
+### Chicken Heat (1.0.5+)
+**More → Chicken Heat** in the app sets when the heat lamp comes on and goes off, and optional hours. The bridge saves it
+as the "Chicken Heat by coop temperature" automation (the same one as before, so there's no duplicate). On first run it
+copies the temperatures already set in Home Assistant into the app. After that, change them in the app.
+
 ### Watt Check (1.0.4+)
 **More → Watt Check** measures one device from Sense's whole-house reading: the house is read for a few
 seconds, you switch the device on, then off, and the app shows the jump in watts and what it costs.
