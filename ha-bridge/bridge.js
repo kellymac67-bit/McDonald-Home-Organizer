@@ -8,7 +8,7 @@ import net from 'node:net';
 import WebSocket from 'ws';
 import { createClient } from '@supabase/supabase-js';
 
-const VERSION = '1.0.4';
+const VERSION = '1.0.5';
 const opts = JSON.parse(fs.readFileSync(process.env.OPTIONS_FILE || '/data/options.json', 'utf8'));
 // The add-on's Home Assistant token: in the environment, or (under s6-overlay) in its container-environment file
 const readFile = f => { try { return fs.readFileSync(f, 'utf8').trim(); } catch { return ''; } };
@@ -1238,6 +1238,81 @@ async function loadRoutines() {
   log(`Routines saved: ${r.data.filter(x => x.enabled).map(x => x.name).join(', ') || 'none'}${plug ? '' : ' (no Tesla Wall Connector found yet — add it in Home Assistant with an Area)'}`);
 }
 
+// ---------------------------------------------------------------- Heat control (Chicken Heat)
+// The app sets "on below / off above" (and optional hours). Saved into Home Assistant as one automation per
+// heater, so the lamp keeps working on the Pi when the internet is down.
+const HEAT_FILE = process.env.HEAT_FILE || '/data/heat.json';
+let heatHash = '', heatWarned = false;
+async function haConfigGet(kind, id) {
+  const r = await fetch(`${HA_API}/config/${kind}/config/${id}`, { signal: AbortSignal.timeout(20e3), headers: { Authorization: `Bearer ${TOKEN}` } });
+  if (r.status === 404) return null;
+  if (!r.ok) throw new Error(`Home Assistant answered ${r.status} for ${kind} ${id}`);
+  return r.json();
+}
+// First run: copy the numbers already set in Home Assistant into the app, so nothing changes by surprise
+async function heatFromHa(h) {
+  const cfg = h.ha_automation_id ? await haConfigGet('automation', h.ha_automation_id) : null;
+  const upd = { from_ha: true };
+  const ents = t => [].concat(t.entity_id || []);
+  for (const t of cfg ? (cfg.triggers || cfg.trigger || []) : []) {
+    if ((t.trigger || t.platform) !== 'numeric_state' || !ents(t).includes(h.sensor_entity)) continue;
+    if (t.below != null && !isNaN(+t.below)) upd.on_below = +t.below;
+    if (t.above != null && !isNaN(+t.above)) upd.off_above = +t.above;
+  }
+  if (upd.on_below != null && upd.off_above != null && upd.off_above <= upd.on_below) { delete upd.on_below; delete upd.off_above; }
+  const r = await sb.from('ha_heat_controls').update(upd).eq('id', h.id);
+  if (!ok(r, 'Saving heat settings from Home Assistant')) return false;
+  Object.assign(h, upd);
+  log(`${h.name}: copied from Home Assistant — on below ${h.on_below}°, off above ${h.off_above}°`);
+  return true;
+}
+async function syncHeat() {
+  const r = await sb.from('ha_heat_controls').select('*').order('name');
+  if (r.error) { if (!heatWarned && !/ha_heat_controls/.test(r.error.message)) log('Reading heat settings:', r.error.message); heatWarned = true; return; }
+  if (!haReady) return;
+  for (const h of r.data.filter(x => !x.from_ha)) await heatFromHa(h);
+  const hash = JSON.stringify(r.data.map(h => [h.id, h.switch_entity, h.sensor_entity, h.ha_automation_id, h.on_below, h.off_above, h.use_hours, h.start_time, h.end_time, h.enabled]));
+  if (hash === heatHash) return;
+  let prev = [];
+  try { prev = JSON.parse(fs.readFileSync(HEAT_FILE, 'utf8')); } catch {}
+  const made = [];
+  for (const h of r.data) {
+    const aid = h.ha_automation_id || `mh_heat_${short(h.id)}`;
+    if (!h.enabled) continue;
+    const T = h.sensor_entity, SW = h.switch_entity, dom = SW.split('.')[0] === 'light' ? 'light' : 'homeassistant';
+    const lo = Number(h.on_below), hi = Number(h.off_above);
+    const hm = t => String(t).slice(0, 5) + ':00';
+    const inHours = { condition: 'time', after: hm(h.start_time), before: hm(h.end_time) };
+    const triggers = [
+      { trigger: 'numeric_state', entity_id: T, below: lo },
+      { trigger: 'numeric_state', entity_id: T, above: hi },
+      { trigger: 'time_pattern', minutes: '/15' },
+      { trigger: 'homeassistant', event: 'start' }];
+    const choose = [];
+    if (h.use_hours) {
+      triggers.push({ trigger: 'time', at: hm(h.start_time) }, { trigger: 'time', at: hm(h.end_time) });
+      choose.push({ conditions: [{ condition: 'not', conditions: [inHours] }, { condition: 'state', entity_id: SW, state: 'on' }],
+        sequence: [{ action: `${dom}.turn_off`, target: { entity_id: SW } }] });
+    }
+    choose.push(
+      { conditions: [{ condition: 'numeric_state', entity_id: T, below: lo }, ...(h.use_hours ? [inHours] : []), { condition: 'state', entity_id: SW, state: 'off' }],
+        sequence: [{ action: `${dom}.turn_on`, target: { entity_id: SW } }] },
+      { conditions: [{ condition: 'numeric_state', entity_id: T, above: hi }, { condition: 'state', entity_id: SW, state: 'on' }],
+        sequence: [{ action: `${dom}.turn_off`, target: { entity_id: SW } }] });
+    const hours = h.use_hours ? ` Only between ${String(h.start_time).slice(0, 5)} and ${String(h.end_time).slice(0, 5)} (off the rest of the day).` : '';
+    await haConfig('POST', 'automation', aid, { id: aid, alias: `${h.name} by ${/coop/i.test(T) ? 'coop' : ''} temperature`.replace('by  ', 'by '), mode: 'single',
+      description: `On below ${lo}°, off above ${hi}°.${hours} Re-checks every 15 minutes and after a restart. Made by the McDonald Home app — change it in the app (More > ${h.name}), not here.`,
+      triggers, conditions: [], actions: [{ choose }] });
+    made.push(aid);
+  }
+  // a heater switched off in the app: remove its automation (including the original one set up in Home Assistant)
+  const gone = [...new Set([...prev, ...r.data.filter(h => !h.enabled && h.ha_automation_id).map(h => h.ha_automation_id)])].filter(x => !made.includes(x));
+  for (const id of gone) await haConfig('DELETE', 'automation', id);
+  fs.writeFileSync(HEAT_FILE, JSON.stringify(made));
+  heatHash = hash;
+  log(`Heat control saved: ${r.data.map(h => h.enabled ? `${h.name} on below ${h.on_below}° / off above ${h.off_above}°${h.use_hours ? ` (${String(h.start_time).slice(0, 5)}–${String(h.end_time).slice(0, 5)})` : ''}` : `${h.name} off (by hand only)`).join(', ') || 'none'}`);
+}
+
 const every = (ms, fn) => setInterval(() => fn().catch(e => log(e.message)), ms);
 
 // ---------------------------------------------------------------- Start
@@ -1261,6 +1336,8 @@ setTimeout(async () => { try { await seedScenes(); await loadScenes(); } catch (
 every(30e3, loadScenes);
 every(30e3, loadRoutines);
 setTimeout(() => loadRoutines().catch(e => log('Routines:', e.message)), 8000);
+every(30e3, syncHeat);
+setTimeout(() => syncHeat().catch(e => log('Heat control:', e.message)), 10000);
 if (useMonnit) { monnitRound().catch(e => log('Monnit:', e.message)); every(5 * 60e3, monnitRound); }
 if (GW_IP) { let fails = 0;
   every(60e3, () => modbusRound().then(() => { fails = 0; }, e => { if (++fails === 3) log(`Monnit gateway at ${GW_IP}: ${e.message} — is the MODBUS interface turned on and the IP right?`); }));

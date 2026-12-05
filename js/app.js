@@ -2,7 +2,7 @@
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2';
 import { SUPABASE_URL, SUPABASE_KEY, PUBLIC_URL } from './config.js';
 
-const VERSION = '2.17.0';
+const VERSION = '2.18.0';
 const recoveryLink = /type=recovery/.test(location.hash);
 const configured = /^https:\/\//.test(SUPABASE_URL) && SUPABASE_KEY && !SUPABASE_KEY.startsWith('PASTE');
 const sb = configured ? createClient(SUPABASE_URL, SUPABASE_KEY, {
@@ -173,7 +173,7 @@ const routes = [
   [/^\/b\/([^/]+)$/, viewBox], [/^\/loc\/([^/]+)$/, viewLoc],
   [/^\/places$/, viewPlaces], [/^\/scan$/, viewScan], [/^\/new$/, viewNewBox], [/^\/new-place$/, viewNewLoc],
   [/^\/devices$/, viewDeviceAdmin],
-  [/^\/routines$/, viewRoutines], [/^\/energy$/, viewEnergy], [/^\/watt$/, viewWattCheck], [/^\/sprinklers$/, viewSprinklers], [/^\/alerts$/, viewAlerts], [/^\/tesla$/, viewTesla], [/^\/activity$/, viewActivity], [/^\/routine\/([^/]+)\/edit$/, viewRoutineEdit], [/^\/routine\/([^/]+)$/, viewRoutine],
+  [/^\/routines$/, viewRoutines], [/^\/heat$/, viewHeat], [/^\/energy$/, viewEnergy], [/^\/watt$/, viewWattCheck], [/^\/sprinklers$/, viewSprinklers], [/^\/alerts$/, viewAlerts], [/^\/tesla$/, viewTesla], [/^\/activity$/, viewActivity], [/^\/routine\/([^/]+)\/edit$/, viewRoutineEdit], [/^\/routine\/([^/]+)$/, viewRoutine],
   [/^\/more$/, viewMore], [/^\/labels$/, viewLabels], [/^\/categories$/, viewCats], [/^\/family$/, viewFamily],
 ];
 function render() {
@@ -323,14 +323,16 @@ const canCams = () => !!(S.me?.is_admin || S.me?.see_cameras);
 const canControl = () => !!(S.me?.is_admin || S.me?.can_control);
 const canUnlock = () => !!(S.me?.is_admin || S.me?.can_unlock);
 async function loadDevices() {
-  const [d, st, al, sc, rt] = await Promise.all([
+  const [d, st, al, sc, rt, ht] = await Promise.all([
     sb.from('ha_devices').select('*').order('name'),
     sb.from('ha_bridge_status').select('*').eq('id', 1).maybeSingle(),
     sb.from('ha_area_links').select('*'),
     sb.from('ha_scenes').select('*').order('sort'),
     sb.from('ha_routines').select('*').order('sort'),
+    sb.from('ha_heat_controls').select('*').order('name'),
   ]);
   S.routines = rt.error ? [] : rt.data;
+  S.heat = ht.error ? [] : ht.data;
   S.scenes = sc.error ? [] : sc.data;
   S.devices = d.error ? [] : d.data.map(applyThermoHold);
   S.bridge = st.error ? null : st.data;
@@ -1731,7 +1733,7 @@ function routineCheck(key, rt) {
     const heat = findDev(t => /chicken|coop/.test(t) && /heat|lamp/.test(t), ['switch', 'light'])[0];
     if (!temp && !heat) return null;
     const n = temp ? parseFloat(temp.state) : NaN;
-    return { icon: '🐔', title: 'Chickens', text: [temp ? `Coop ${devValue(temp).text}` : '', heat ? `heat ${heat.state === 'on' ? 'on' : 'off'}` : ''].filter(Boolean).join(' · '), st: !isNaN(n) && n < 35 && heat?.state !== 'on' ? 'warn' : 'ok' };
+    return { icon: '🐔', title: 'Chickens', href: (S.heat || []).length ? '/heat' : '', text: [temp ? `Coop ${devValue(temp).text}` : '', heat ? `heat ${heat.state === 'on' ? 'on' : 'off'}` : ''].filter(Boolean).join(' · '), st: !isNaN(n) && n < (+(S.heat || [])[0]?.on_below || 35) && heat?.state !== 'on' ? 'warn' : 'ok' };
   }
   if (key === 'weather') {
     const ot = outdoorTemp(); if (!ot) return null;
@@ -1782,7 +1784,7 @@ function viewRoutine(id) {
     const done = items.filter(x => t.includes(x)).length;
     el.innerHTML = `${items.length ? `<section class="hsec"><div class="row" style="justify-content:space-between"><div class="lab">Don't forget</div><span class="small muted">${done} of ${items.length}</span></div>
         <div class="card" style="padding:2px 14px"><div class="list">${items.map((x, i) => `<button class="rtick ${t.includes(x) ? 'done' : ''}" data-tick="${i}"><span class="box">${t.includes(x) ? '✓' : ''}</span><span class="grow">${esc(x)}</span></button>`).join('')}</div></div></section>` : ''}
-      ${checks.length ? `<section class="hsec"><div class="lab">Around the house</div><div class="card" style="padding:2px 14px"><div class="list">${checks.map(c => `<div class="rcheck ${c.st}"><span class="ic">${c.icon}</span><div class="grow" style="min-width:0"><div class="nm">${esc(c.title)}</div><div class="small">${esc(c.text)}</div></div>${c.btn || `<span class="rst">${c.st === 'ok' ? '✅' : c.st === 'warn' ? '⚠️' : ''}</span>`}</div>`).join('')}</div></div></section>` : ''}
+      ${checks.length ? `<section class="hsec"><div class="lab">Around the house</div><div class="card" style="padding:2px 14px"><div class="list">${checks.map(c => `<div class="rcheck ${c.st}"><span class="ic">${c.icon}</span><div class="grow" style="min-width:0"><div class="nm">${c.href ? `<a href="${c.href}" style="color:inherit">${esc(c.title)} ›</a>` : esc(c.title)}</div><div class="small">${esc(c.text)}</div></div>${c.btn || `<span class="rst">${c.st === 'ok' ? '✅' : c.st === 'warn' ? '⚠️' : ''}</span>`}</div>`).join('')}</div></div></section>` : ''}
       ${rt.button === 'leave' ? `<button class="btn primary" id="rgo">Leaving now — lock up, lights off, thermostat to Eco</button>` : rt.button === 'home' ? `<button class="btn primary" id="rgo">I'm home — thermostat out of Eco</button>` : ''}
       ${done === items.length && items.length ? '<p class="center small muted" style="margin:0">All set. Drive safe! 🚗</p>' : ''}`;
     $$('[data-tick]', el).forEach(b => b.onclick = () => { const x = items[+b.dataset.tick]; const cur = ticks(rt); setTicks(rt, cur.includes(x) ? cur.filter(y => y !== x) : [...cur, x]); draw(); });
@@ -1852,6 +1854,69 @@ function viewRoutineEdit(id) {
   };
   const del = $('#rdel');
   if (del) del.onclick = async () => { if (!confirm(`Delete ${rt.name}?`)) return; await run(sb.from('ha_routines').delete().eq('id', rt.id)); S.routines = S.routines.filter(x => x.id !== rt.id); toast('Deleted'); go('/routines', true); };
+}
+
+// ---- Heat control (Chicken Heat): when the lamp comes on and goes off ----
+function viewHeat() {
+  header((S.heat || [])[0]?.name || 'Chicken Heat', { backBtn: true }); tabs('more');
+  const admin = !!S.me.is_admin;
+  const hm = t => String(t || '').slice(0, 5);
+  const edits = new Map();   // id → working copy
+  const draw = () => {
+    const list = S.heat || [];
+    if (!list.length) { view().innerHTML = '<div class="card muted">Not set up yet — run <b>supabase/016_heat_control.sql</b> in Supabase, then update the bridge to 1.0.5.</div>'; return; }
+    view().innerHTML = list.map(h0 => {
+      const h = edits.get(h0.id) || structuredClone(h0); edits.set(h0.id, h);
+      const temp = (S.devices || []).find(d => d.entity_id === h.sensor_entity), lamp = (S.devices || []).find(d => d.entity_id === h.switch_entity);
+      const step = (k, label) => `<div class="row" style="justify-content:space-between;flex-wrap:nowrap"><span>${label}</span>${admin
+        ? `<span class="tq"><button class="btn sm" data-h="${h.id}" data-k="${k}" data-dir="-1" aria-label="${label} lower">−</button><b>${esc(tdeg(h[k]))}</b><button class="btn sm" data-h="${h.id}" data-k="${k}" data-dir="1" aria-label="${label} higher">＋</button></span>`
+        : `<b>${esc(tdeg(h[k]))}</b>`}</div>`;
+      return `<div class="card">
+        <div class="tnow"><span class="tbig">${temp ? esc(devValue(temp).text) : '–'}</span><span class="small muted">${temp ? `${esc(devName(temp))}${temp.last_changed ? ` · ${relTime(temp.last_changed)}` : ''}` : 'thermometer not found'}<br>Lamp is <b>${lamp ? (lamp.state === 'on' ? 'on' : lamp.state === 'off' ? 'off' : esc(lamp.state)) : '–'}</b></span></div>
+        ${h0.from_ha ? '' : '<p class="small muted" style="margin:0">Waiting for the house to send over the temperatures set in Home Assistant (bridge 1.0.5 does this within a minute).</p>'}
+        <label class="chk"><input type="checkbox" data-en="${h.id}" ${h.enabled ? 'checked' : ''} ${admin ? '' : 'disabled'}> Switch the lamp automatically</label>
+        <div ${h.enabled ? '' : 'hidden'} style="display:flex;flex-direction:column;gap:10px">
+          ${step('on_below', '🔥 Turn on below')}
+          ${step('off_above', '❄️ Turn off above')}
+          <span class="small muted">In between, the lamp stays as it is, so it doesn't flick on and off.</span>
+          <label class="chk"><input type="checkbox" data-uh="${h.id}" ${h.use_hours ? 'checked' : ''} ${admin ? '' : 'disabled'}> Only during certain hours</label>
+          <div ${h.use_hours ? '' : 'hidden'}>
+            <div class="row" style="gap:8px;flex-wrap:nowrap"><input type="time" data-st="${h.id}" value="${hm(h.start_time)}" ${admin ? '' : 'disabled'}><span>to</span><input type="time" data-et="${h.id}" value="${hm(h.end_time)}" ${admin ? '' : 'disabled'}></div>
+            <span class="small muted">Outside these hours the lamp is switched off, even if it's cold.</span>
+          </div>
+        </div>
+        ${h.enabled ? '' : '<p class="small muted" style="margin:0">The lamp is only switched by hand (Home tab or the Chicken Coop page).</p>'}
+        ${admin ? `<button class="btn primary" data-save="${h.id}">Save</button>` : '<p class="small muted" style="margin:0">Only an admin can change these.</p>'}
+        <p class="small muted" style="margin:0">Runs on the Pi at home, so it keeps working when the internet is down. Saved changes reach Home Assistant within a minute.</p>
+      </div>`;
+    }).join('');
+    const get = id => edits.get(id);
+    $$('[data-k]').forEach(b => b.onclick = () => {
+      const h = get(b.dataset.h), k = b.dataset.k, v = Math.round(+h[k] + +b.dataset.dir);
+      if (k === 'on_below' && (v < -20 || v > +h.off_above - 3)) return toast('Keep at least 3° between on and off');
+      if (k === 'off_above' && (v > 110 || v < +h.on_below + 3)) return toast('Keep at least 3° between on and off');
+      h[k] = v; draw();
+    });
+    $$('[data-en]').forEach(c => c.onchange = () => { get(c.dataset.en).enabled = c.checked; draw(); });
+    $$('[data-uh]').forEach(c => c.onchange = () => { get(c.dataset.uh).use_hours = c.checked; draw(); });
+    $$('[data-st]').forEach(i => i.onchange = () => { get(i.dataset.st).start_time = i.value || '18:00'; });
+    $$('[data-et]').forEach(i => i.onchange = () => { get(i.dataset.et).end_time = i.value || '08:00'; });
+    $$('[data-save]').forEach(b => b.onclick = async () => {
+      const h = get(b.dataset.save);
+      if (h.use_hours && hm(h.start_time) === hm(h.end_time)) return toast('Pick different start and end times');
+      b.disabled = true;
+      try {
+        const saved = await run(sb.from('ha_heat_controls').update({ on_below: h.on_below, off_above: h.off_above, enabled: h.enabled, use_hours: h.use_hours,
+          start_time: hm(h.start_time), end_time: hm(h.end_time), from_ha: true, updated_at: new Date().toISOString() }).eq('id', h.id).select().single());
+        S.heat = S.heat.map(x => x.id === saved.id ? saved : x); edits.delete(saved.id);
+        toast(saved.enabled ? `Saved: on below ${tdeg(saved.on_below)}, off above ${tdeg(saved.off_above)}` : 'Saved: switched by hand only', 3500);
+        draw();
+      } catch { b.disabled = false; }
+    });
+  };
+  draw();
+  // keep the live reading fresh, but don't wipe changes that haven't been saved
+  S.cleanup = pollDevices(() => { if (![...edits.entries()].some(([id, h]) => JSON.stringify(h) !== JSON.stringify((S.heat || []).find(x => x.id === id)))) { edits.clear(); draw(); } }, 10000);
 }
 
 // ---- Home ----
@@ -2680,6 +2745,7 @@ function viewMore() {
       ${settingSwitches().length ? `<a class="locrow" href="/alerts"><span class="nm">🔔 Alert settings</span><span class="muted">${settingSwitches().filter(d => d.state === 'on').length} of ${settingSwitches().length} on ›</span></a>` : ''}
       ${shownDevices().some(isSprinkler) ? '<a class="locrow" href="/sprinklers"><span class="nm">💧 Sprinklers</span><span class="muted">›</span></a>' : ''}
       ${carDevices().length ? `<a class="locrow" href="/tesla"><span class="nm">⚡ Tesla — ${esc(carName())}</span><span class="muted">›</span></a>` : ''}
+      ${(S.heat || []).map(h => `<a class="locrow" href="/heat"><span class="nm">🐔 ${esc(h.name)}</span><span class="muted">${h.enabled ? `on below ${tdeg(h.on_below)} · off above ${tdeg(h.off_above)}` : 'by hand only'} ›</span></a>`).join('')}
       <a class="locrow" href="/routines"><span class="nm">Routines (Tesla checklists)</span><span class="count">${(S.routines || []).length}</span></a>
       ${S.me.is_admin ? `<a class="locrow" href="/devices"><span class="nm">Home devices &amp; cameras</span><span class="count">${(S.devices || []).filter(d => d.enabled).length}</span></a>` : ''}
       <a class="locrow" href="#" id="exp"><span class="nm">Download everything (spreadsheet)</span><span class="muted">CSV</span></a>
