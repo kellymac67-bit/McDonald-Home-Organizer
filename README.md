@@ -68,7 +68,7 @@ Open the site → **First time here? Create your password** with your email → 
 |---|---|
 | `index.html`, `app.css`, `js/app.js` | The app |
 | `js/config.js` | Supabase address and key |
-| `supabase/001_setup.sql` … `008_scenes.sql` | Database setup — run all, in order, in Supabase |
+| `supabase/001_setup.sql` … `017_automations.sql` | Database setup — run all, in order, in Supabase (`015_watt_check_undo.sql` and `017_automations_undo.sql` remove those features) |
 | `repository.yaml`, `ha-bridge/` | Home Assistant add-on that connects the house to the app (see `ha-bridge/DOCS.md`) |
 | `manifest.json`, `sw.js`, `icons/` | Home-screen app support |
 | `netlify.toml` | Hosting settings (every page address opens the app) |
@@ -118,3 +118,22 @@ More → **Watt Check** measures one device from Sense's whole-house reading: pi
 2. Update the bridge to 1.0.4.
 
 **To remove it:** run `supabase/015_watt_check_undo.sql` and revert the "Watt Check" commit (app 2.17.0 / bridge 1.0.4).
+
+## Automations (app 2.19.0 / bridge 1.1.0)
+More → **Automations**: *When → Only if → Do*. Start from an idea (Welcome home after dark, Everyone's gone, Bedtime door check, Garage left open, Water leak, Cold coop, Winter laying light, Doorbell flashes the shop, Shop lights off when empty, Charge the Tesla from solar, Running on generator, High wind, Trip on the calendar) or from scratch.
+- **When** (any one starts it): a time, sunrise/sunset, someone or the car arriving or leaving (or the first one home / last one out), a reading going above or below, a device changing (garage, lock, lights, plugs, leak sensor, car plug), camera motion / no motion / doorbell, the generator starting or stopping, extra solar, a calendar event.
+- **Only if** (all must be true): dark or daylight, between times or on certain days, a device's state, a reading, someone or nobody home.
+- **Do** (in order): lights and plugs on/off, a scene, flash lights, the thermostat (temperature or Eco), lock a door, close the garage, *ask* to open or unlock, a phone alert (with an optional *Close garage* or *Lock doors* button, `[value]` and `[time]` in the text), a camera picture, wait, continue only if….
+- **Safety:** an automation can lock and close by itself but never unlock or open. *Ask* sends a phone alert with a button; nothing happens unless someone taps it, and the button expires after the time you pick. Door and garage steps need *Can lock/unlock doors*.
+- **Master switch** at the top of the list: off, *Pause 1 hour* or *Pause until 6 am* takes every automation out of Home Assistant within ~15 seconds. Scene schedules, Chicken Heat, routines and alerts aren't affected.
+- Each automation page shows it in plain words, what it did (ran, asked, you said yes/no, expired, problems such as a device that's gone), **Run now** (skips "Only if"), Duplicate and Delete. The builder has **Save & test**.
+- Admins can make automations; others need **Can make automations** (More → Family members).
+- The bridge saves each one into Home Assistant as **Automation: …**, so it runs on the Pi even without internet. Change them in the app, not in Home Assistant.
+- *Someone arrives* needs the Home Assistant Companion app on each phone (it creates a person). *Calendar* needs the Google Calendar integration in Home Assistant.
+
+Setup:
+1. Before updating, make a Home Assistant backup (Settings → System → Backups → Back up now).
+2. Run `supabase/017_automations.sql` in Supabase.
+3. Update the McDonald Home Bridge add-on to 1.1.0.
+
+**To remove it:** in the app turn the master switch off and wait a minute (the bridge removes every "Automation: …" it made), run `supabase/017_automations_undo.sql`, and revert the "Automations" commit. If you run the undo file first, bridge 1.1.0 also removes its automations from Home Assistant once it sees the tables are gone.

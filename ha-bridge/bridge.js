@@ -7,8 +7,9 @@ import fs from 'node:fs';
 import net from 'node:net';
 import WebSocket from 'ws';
 import { createClient } from '@supabase/supabase-js';
+import { buildAutomation, autoId } from './automations.js';
 
-const VERSION = '1.0.5';
+const VERSION = '1.1.0';
 const opts = JSON.parse(fs.readFileSync(process.env.OPTIONS_FILE || '/data/options.json', 'utf8'));
 // The add-on's Home Assistant token: in the environment, or (under s6-overlay) in its container-environment file
 const readFile = f => { try { return fs.readFileSync(f, 'utf8').trim(); } catch { return ''; } };
@@ -105,7 +106,7 @@ async function startHa() {
     log('Connected to Home Assistant', haVersion);
     haCall({ type: 'get_config' }).then(c => { if (c?.time_zone) haTZ = c.time_zone; }).catch(() => {});
     await haCall({ type: 'subscribe_events', event_type: 'state_changed' });
-    for (const t of ['area_registry_updated', 'device_registry_updated', 'entity_registry_updated', 'automation_triggered', 'script_started'])
+    for (const t of ['area_registry_updated', 'device_registry_updated', 'entity_registry_updated', 'automation_triggered', 'script_started', 'mcdonald_home_automation', 'mcdonald_home_snapshot'])
       await haCall({ type: 'subscribe_events', event_type: t });
     await buildCatalog();
   } catch (e) {
@@ -119,6 +120,8 @@ let deviceOf = new Map();       // entity_id → HA device id
 let camerasOf = new Map();      // HA device id → [camera entity ids]
 let motionOf = new Map();       // motion event / binary_sensor entity → HA device id
 let settings = new Map();       // entity_id → { enabled, snapshot_minutes } (set in the app)
+let camEvents = new Map();      // camera entity → [{ entity_id, domain, dc }] motion/doorbell sources (for automations)
+let autoInfo = { phones: [], presence: [], calendars: [] };   // reported to the app for the automation builder
 let catalogTimer = null;
 
 function scheduleCatalog(ms = 15e3) {
@@ -151,7 +154,7 @@ async function buildCatalog() {
   }
 
   seProblems.clear(); camBatteries.clear(); const tapoCams = new Set();
-  const rows = new Map(), dOf = new Map(), cOf = new Map(), mOf = new Map(), defaults = new Map();
+  const rows = new Map(), dOf = new Map(), cOf = new Map(), mOf = new Map(), defaults = new Map(), evOf = new Map();
   for (const e of entities) {
     if (e.disabled_by || e.hidden_by) continue;
     const dev = devById.get(e.device_id);
@@ -169,7 +172,7 @@ async function buildCatalog() {
         ((domain === 'event' && ['motion', 'doorbell'].includes(dc)) || (domain === 'binary_sensor' && dc === 'motion')
          // Ring "Last activity" is polled, so it still works when Ring's instant push is broken
          || (domain === 'sensor' && dc === 'timestamp' && /_last_activity$/.test(e.entity_id))))
-      mOf.set(e.entity_id, e.device_id);
+      { mOf.set(e.entity_id, e.device_id); evOf.set(e.device_id, [...(evOf.get(e.device_id) || []), { entity_id: e.entity_id, domain, dc: domain === 'sensor' ? 'activity' : dc }]); }
 
     if (domain === 'sensor' && dc === 'battery' && cameraDevs.has(e.device_id) && batteryDevs.has(e.device_id) && !isNaN(parseFloat(s.state)))
       camBatteries.set(e.entity_id, dev ? (dev.name_by_user || dev.name || '') : e.entity_id);
@@ -248,6 +251,24 @@ async function buildCatalog() {
   for (let i = 0; i < gone.length; i += 100) ok(await sb.from('ha_devices').delete().in('entity_id', gone.slice(i, i + 100)), 'Removing devices');
 
   catalog = rows; deviceOf = dOf; camerasOf = cOf; motionOf = mOf;
+  camEvents = new Map([...rows.values()].filter(r => r.kind === 'camera').map(r => [r.entity_id, evOf.get(dOf.get(r.entity_id)) || []]));
+  // for the automation builder: people and the car (arrive / leave), calendars, and the phones that can get alerts
+  const regOf = new Map(entities.map(e => [e.entity_id, e]));
+  const nm = s => s.attributes.friendly_name || s.entity_id;
+  let phones = [];
+  try { phones = Object.keys((await haCall({ type: 'get_services' })).notify || {}).filter(k => k.startsWith('mobile_app_')); } catch {}
+  autoInfo = {
+    phones: phones.map(p => { const d = devices.find(x => (x.identifiers || []).some(i => i[0] === 'mobile_app') && `mobile_app_${slug(x.name || '')}` === p);
+      return { service: p, name: d ? (d.name_by_user || d.name) : p.replace(/^mobile_app_/, '').replace(/_/g, ' ') }; }),
+    presence: [
+      ...states.filter(s => s.entity_id.startsWith('person.')).map(s => ({ entity_id: s.entity_id, name: nm(s), kind: 'person', state: s.state })),
+      ...states.filter(s => s.entity_id.startsWith('device_tracker.') && ['teslemetry', 'tessie', 'tesla_fleet'].includes(regOf.get(s.entity_id)?.platform) && !regOf.get(s.entity_id)?.disabled_by)
+        .map(s => ({ entity_id: s.entity_id, name: nm(s), kind: 'car', state: s.state })),
+    ],
+    calendars: states.filter(s => s.entity_id.startsWith('calendar.')).map(s => ({ entity_id: s.entity_id, name: nm(s) })),
+    cameras: [...camEvents].map(([cam, ev]) => ({ entity_id: cam, motion: ev.some(e => e.dc !== 'doorbell'), doorbell: ev.some(e => e.dc === 'doorbell') })),
+    defaultPhones: notifyTargets(),
+  };
   await loadSettings();
   // plug-in cameras that were set to "motion only" before 0.2.3 and never had a picture → every 15 min
   const fix = [...rows.values()].filter(r => r.kind === 'camera' && !r.on_battery && !r.snapshot_at && settings.get(r.entity_id)?.snapshot_minutes === 0).map(r => r.entity_id);
@@ -313,6 +334,12 @@ async function syncTempAlerts() {
 const dirty = new Set();
 function onHaEvent(ev) {
   if (ev.event_type === 'automation_triggered' || ev.event_type === 'script_started') { rememberRun(ev); return; }
+  if (ev.event_type === 'mcdonald_home_automation') { noteAutomationRun(ev.data); return; }
+  if (ev.event_type === 'mcdonald_home_snapshot') {
+    const cam = ev.data?.entity_id;
+    if (catalog.get(cam)?.kind === 'camera') takeSnapshot(cam, 'automation').catch(e => log('Automation snapshot', cam, 'failed:', e.message));
+    return;
+  }
   if (ev.event_type !== 'state_changed') { if (ev.event_type?.endsWith('_registry_updated')) scheduleCatalog(); return; }
   const { entity_id, new_state, old_state } = ev.data;
   if (!new_state) return;
@@ -928,12 +955,15 @@ async function runOffTimers() {
 }
 
 // ---------------------------------------------------------------- Housekeeping
+let hasAutoInfo = true;
 async function heartbeat() {
-  ok(await sb.from('ha_bridge_status').upsert({
-    id: 1, last_seen: new Date().toISOString(), version: VERSION, ha_version: haVersion,
+  const row = () => ({ id: 1, last_seen: new Date().toISOString(), version: VERSION, ha_version: haVersion,
     message: haReady ? `OK — ${catalog.size} devices` : 'Not connected to Home Assistant',
-    ...(hasTimerCol ? { timers: offTimers } : {}),
-  }).then(r => { if (r.error && /timers/.test(r.error.message)) { hasTimerCol = false; return sb.from('ha_bridge_status').upsert({ id: 1, last_seen: new Date().toISOString(), version: VERSION, ha_version: haVersion, message: 'OK' }); } return r; }), 'Heartbeat');
+    ...(hasTimerCol ? { timers: offTimers } : {}), ...(hasAutoInfo ? { auto_info: autoInfo } : {}) });
+  let r = await sb.from('ha_bridge_status').upsert(row());
+  if (r.error && /auto_info/.test(r.error.message)) { hasAutoInfo = false; r = await sb.from('ha_bridge_status').upsert(row()); }
+  if (r.error && /timers/.test(r.error.message)) { hasTimerCol = false; r = await sb.from('ha_bridge_status').upsert(row()); }
+  ok(r, 'Heartbeat');
 }
 
 async function cleanup() {
@@ -954,7 +984,7 @@ let activityQ = [], hasActivity = true;
 function rememberRun(ev) {
   const name = ev.data?.name || ev.data?.entity_id || '';
   if (!name || !ev.context?.id) return;
-  const label = /^Scene: /.test(name) ? name : /^Schedule: /.test(name) ? name : /^Routine: /.test(name) ? null : `Automation: ${name}`;
+  const label = /^(Scene|Schedule|Automation): /.test(name) ? name : /^Routine: /.test(name) ? null : `Automation: ${name}`;
   if (!label) return;
   const parent = ev.context.parent_id && runs.get(ev.context.parent_id);   // a schedule that ran a scene script → "Schedule: …"
   runs.set(ev.context.id, parent && parent.until > Date.now() ? { ...parent } : { label, until: Date.now() + 120e3 });
@@ -1037,6 +1067,7 @@ async function recordReadings() {
 async function cleanupHistory() {
   if (hasReadings) await sb.from('ha_readings').delete().lt('at', new Date(Date.now() - 90 * 86400e3).toISOString());
   if (hasActivity) await sb.from('ha_activity').delete().lt('at', new Date(Date.now() - 180 * 86400e3).toISOString());
+  if (autoTable) await sb.from('ha_automation_runs').delete().lt('at', new Date(Date.now() - 60 * 86400e3).toISOString());
 }
 
 // ---------------------------------------------------------------- Generator alerts
@@ -1313,6 +1344,116 @@ async function syncHeat() {
   log(`Heat control saved: ${r.data.map(h => h.enabled ? `${h.name} on below ${h.on_below}° / off above ${h.off_above}°${h.use_hours ? ` (${String(h.start_time).slice(0, 5)}–${String(h.end_time).slice(0, 5)})` : ''}` : `${h.name} off (by hand only)`).join(', ') || 'none'}`);
 }
 
+// ---------------------------------------------------------------- Automations (More > Automations in the app)
+// "When → Only if → Do" automations made in the app. Each is saved into Home Assistant as "Automation: <name>" so it
+// runs on the Pi even when the internet is down. The master switch (and each automation's own switch) removes them from
+// Home Assistant while off, so nothing can run. If the app's tables are removed (017_automations_undo.sql), every
+// automation the bridge made is taken out of Home Assistant too.
+const AUTO_FILE = process.env.AUTO_FILE || '/data/automations.json';
+let autoHash = '', autoTable = true, autoWarned = false, autoList = [];
+const autoRunsDone = new Map();     // automation id → run_request.at already handled
+const autoTested = new Map();       // automation id → when a test run started (its own "ran" isn't logged twice)
+const missingTable = e => /ha_automation/.test(e?.message || '') && /exist|schema cache|could not find/i.test(e?.message || '');
+function autoCtx() {
+  const sense = [...catalog.values()].filter(r => r.platform === 'sense' && r.kind === 'sensor' && r.device_class === 'power');
+  const houseUse = sense.find(r => /energy_usage|active_usage|usage$/i.test(r.entity_id) && !/production/i.test(r.entity_id));
+  const inv = [...catalog.values()].filter(r => r.platform === 'solaredge_modbus' && r.kind === 'sensor' && r.device_class === 'power' && !/meter|batter|storage/i.test(r.entity_id + ' ' + r.device_name));
+  const byDev = new Map(); for (const r of inv) if (!byDev.has(r.device_name)) byDev.set(r.device_name, r);
+  const gen = [...catalog.values()].filter(r => r.platform === 'generac' && r.kind === 'sensor');
+  return {
+    catalog: new Map([...catalog].filter(([id]) => settings.get(id)?.enabled !== false)),
+    camEvents, presence: autoInfo.presence, calendars: autoInfo.calendars.map(c => c.entity_id),
+    phones: autoInfo.phones.map(p => p.service), defaultPhones: notifyTargets(), scenes, appUrl: APP_URL,
+    solar: [...byDev.values()].map(r => ({ entity_id: r.entity_id, unit: r.unit })), houseUse: houseUse ? { entity_id: houseUse.entity_id, unit: houseUse.unit } : null,
+    generator: (gen.find(r => /_status$/.test(r.entity_id)) || gen.find(r => /status/.test(r.entity_id)))?.entity_id || null,
+  };
+}
+async function syncAutomations() {
+  let list = [], master = { enabled: false };
+  const [a, m] = await Promise.all([sb.from('ha_automations').select('*').order('created_at'), sb.from('ha_automation_master').select('*').eq('id', 1).maybeSingle()]);
+  if (a.error || m.error) {
+    const e = a.error || m.error;
+    if (!missingTable(e)) { if (!autoWarned) log('Reading automations:', e.message); autoWarned = true; return; }   // a network hiccup: change nothing
+    if (autoTable) log('Automations are not set up in the app (supabase/017_automations.sql) — none in Home Assistant');
+    autoTable = false;
+  } else { autoTable = true; autoWarned = false; list = a.data; master = m.data || { enabled: true }; }
+  autoList = list;
+  if (!haReady || !catalog.size) return;   // the device list isn't loaded yet — don't take anything out by mistake
+  const on = !!master.enabled && !(master.paused_until && Date.parse(master.paused_until) > Date.now());
+  const ctx = autoCtx();
+  const hash = JSON.stringify([on, list.map(x => [x.id, x.name, x.enabled, x.triggers, x.conditions, x.actions, x.cooldown_min]),
+    [...ctx.catalog.keys()].sort(), [...camEvents], ctx.presence.map(p => p.entity_id), ctx.calendars, ctx.phones, [...scenes.keys()], notifyTargets()]);
+  if (hash !== autoHash) {
+    let prev = [];
+    try { prev = JSON.parse(fs.readFileSync(AUTO_FILE, 'utf8')); } catch {}
+    const made = [], notes = [];
+    for (const x of list) {
+      if (!on || !x.enabled) continue;
+      const b = buildAutomation(x, ctx);
+      if (b.problems.length) notes.push({ automation_id: x.id, result: 'problem', note: b.problems.join(' · ').slice(0, 500) });
+      if (!b.ready) continue;
+      await haConfig('POST', 'automation', b.id, b.config);
+      made.push(b.id);
+    }
+    // the "Lock doors" button on an automation's alert ("Close garage" is kept with the routines)
+    const locks = [...ctx.catalog.values()].filter(r => r.kind === 'lock').map(r => r.entity_id);
+    if (made.length && locks.length && list.some(x => (x.actions || []).some(s => s.type === 'alert' && s.button === 'lock_doors'))) {
+      const hid = 'mh_lock_from_alert';
+      await haConfig('POST', 'automation', hid, { id: hid, alias: 'Lock doors from phone alert', mode: 'single',
+        description: 'Made by the McDonald Home app — the Lock doors button on an automation alert.',
+        triggers: [{ trigger: 'event', event_type: 'mobile_app_notification_action', event_data: { action: 'MH_LOCK_DOORS' } }],
+        conditions: [], actions: [{ action: 'lock.lock', target: { entity_id: locks } },
+          ...locks.map(l => ({ event: 'mcdonald_home_command', event_data: { entity_id: l, action: 'lock', by: 'the phone alert', name: catalog.get(l)?.name || l } }))] });
+      made.push(hid);
+    }
+    for (const id of prev.filter(x => !made.includes(x))) await haConfig('DELETE', 'automation', id);
+    fs.writeFileSync(AUTO_FILE, JSON.stringify(made));
+    if (notes.length && autoTable) await sb.from('ha_automation_runs').insert(notes);
+    autoHash = hash; autoEntity.clear();
+    log(`Automations saved: ${on ? `${made.length} running${list.length - made.length ? `, ${list.length - made.length} off or incomplete` : ''}` : `master switch off${master.paused_until ? ` until ${master.paused_until}` : ''} — none running`}`);
+  }
+  await runAutomationRequests(list, on);
+}
+// "Test it now" / "Run now" from the app
+const autoEntity = new Map();       // HA automation config id → entity id (automation.automation_…)
+async function automationEntity(cfgId) {
+  if (!autoEntity.size) for (const e of await haCall({ type: 'config/entity_registry/list' })) if (e.platform === 'automation' && e.unique_id) autoEntity.set(e.unique_id, e.entity_id);
+  return autoEntity.get(cfgId);
+}
+async function runAutomationRequests(list, on) {
+  for (const x of list) {
+    const rq = x.run_request; if (!rq?.at || autoRunsDone.get(x.id) === rq.at) continue;
+    autoRunsDone.set(x.id, rq.at);
+    let result = { at: new Date().toISOString(), ok: false, text: '' };
+    if (Date.now() - Date.parse(rq.at) > 2 * 60e3) result.text = 'Too late — the house was offline';
+    else if (!on) result.text = 'The master switch is off';
+    else if (!x.enabled) result.text = 'This automation is off — turn it on first';
+    else {
+      const eid = await automationEntity(autoId(x.id)).catch(() => null);
+      if (!eid) result.text = "It isn't in Home Assistant yet — check for problems below";
+      else {
+        try {
+          await haCall({ type: 'call_service', domain: 'automation', service: 'trigger', service_data: { skip_condition: rq.skip_conditions !== false }, target: { entity_id: eid } });
+          result = { ...result, ok: true, text: rq.skip_conditions !== false ? 'Ran the steps (skipping "Only if")' : 'Ran' };
+          autoTested.set(x.id, Date.now());
+          ok(await sb.from('ha_automation_runs').insert({ automation_id: x.id, result: 'test', note: `${result.text} — asked by ${rq.by}` }), 'Saving automation run');
+        } catch (e) { result.text = e.message; }
+      }
+    }
+    log(`Automation ${x.name}: run asked by ${rq.by} — ${result.text}`);
+    ok(await sb.from('ha_automations').update({ run_request: null, run_result: result }).eq('id', x.id), 'Saving run result');
+  }
+}
+// what each automation did, from the events its steps fire in Home Assistant
+function noteAutomationRun(d) {
+  if (!autoTable || !d?.id || !autoList.some(x => x.id === d.id)) return;
+  const result = ['ran', 'asked', 'approved', 'declined', 'expired'].includes(d.result) ? d.result : 'ran';
+  if (result === 'ran' && Date.now() - (autoTested.get(d.id) || 0) < 15e3) return;
+  sb.from('ha_automation_runs').insert({ automation_id: d.id, result, note: String(d.note || '').slice(0, 300) })
+    .then(r => ok(r, 'Saving automation run'));
+  if (result === 'ran') logActivity({ entity_id: null, name: autoList.find(x => x.id === d.id)?.name || 'Automation', kind: 'automation', event: 'Ran', by_who: 'Automation' });
+}
+
 const every = (ms, fn) => setInterval(() => fn().catch(e => log(e.message)), ms);
 
 // ---------------------------------------------------------------- Start
@@ -1337,6 +1478,8 @@ every(30e3, loadScenes);
 every(30e3, loadRoutines);
 setTimeout(() => loadRoutines().catch(e => log('Routines:', e.message)), 8000);
 every(30e3, syncHeat);
+every(15e3, syncAutomations);
+setTimeout(() => syncAutomations().catch(e => log('Automations:', e.message)), 12000);
 setTimeout(() => syncHeat().catch(e => log('Heat control:', e.message)), 10000);
 if (useMonnit) { monnitRound().catch(e => log('Monnit:', e.message)); every(5 * 60e3, monnitRound); }
 if (GW_IP) { let fails = 0;

@@ -11,6 +11,9 @@ Connects Home Assistant to the McDonald Home Organizer app **without opening any
 - Switch and light **on / off / toggle**, **take a snapshot**, **lock / unlock** and **open / close** (only for people allowed to use doors), scenes, and **thermostat changes** (temperature, mode, Eco — only for people with *Can control*). Sirens can't be operated from the app.
 - Commands older than 2 minutes are ignored (so a "turn on" sent while the house was offline doesn't fire hours later).
 
+## Automations (1.1.0)
+Automations made in the app (More → Automations) are saved into Home Assistant as **Automation: …** and run on the Pi without the internet. The bridge also reports to the app which phones can get alerts, the people and car (for arrive/leave), calendars, and which cameras have motion or a doorbell. While the app's master switch is off or paused, the bridge removes them all from Home Assistant. Automations never unlock or open by themselves — an *ask* step sends a phone alert whose button expires. Needs `supabase/017_automations.sql`.
+
 ## Options
 | Option | Meaning |
 |---|---|

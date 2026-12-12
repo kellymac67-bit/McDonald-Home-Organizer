@@ -2,7 +2,7 @@
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2';
 import { SUPABASE_URL, SUPABASE_KEY, PUBLIC_URL } from './config.js';
 
-const VERSION = '2.18.0';
+const VERSION = '2.19.0';
 const recoveryLink = /type=recovery/.test(location.hash);
 const configured = /^https:\/\//.test(SUPABASE_URL) && SUPABASE_KEY && !SUPABASE_KEY.startsWith('PASTE');
 const sb = configured ? createClient(SUPABASE_URL, SUPABASE_KEY, {
@@ -173,6 +173,7 @@ const routes = [
   [/^\/b\/([^/]+)$/, viewBox], [/^\/loc\/([^/]+)$/, viewLoc],
   [/^\/places$/, viewPlaces], [/^\/scan$/, viewScan], [/^\/new$/, viewNewBox], [/^\/new-place$/, viewNewLoc],
   [/^\/devices$/, viewDeviceAdmin],
+  [/^\/automations$/, viewAutomations], [/^\/automation\/new$/, viewAutoIdeas], [/^\/automation\/([^/]+)\/edit$/, viewAutoEdit], [/^\/automation\/([^/]+)$/, viewAutomation],
   [/^\/routines$/, viewRoutines], [/^\/heat$/, viewHeat], [/^\/energy$/, viewEnergy], [/^\/watt$/, viewWattCheck], [/^\/sprinklers$/, viewSprinklers], [/^\/alerts$/, viewAlerts], [/^\/tesla$/, viewTesla], [/^\/activity$/, viewActivity], [/^\/routine\/([^/]+)\/edit$/, viewRoutineEdit], [/^\/routine\/([^/]+)$/, viewRoutine],
   [/^\/more$/, viewMore], [/^\/labels$/, viewLabels], [/^\/categories$/, viewCats], [/^\/family$/, viewFamily],
 ];
@@ -1295,6 +1296,7 @@ function actIcon(a) {
   if (a.kind === 'lock') return /unlock/i.test(a.event) ? '🔓' : '🔒';
   if (a.kind === 'cover') return '🚗';
   if (a.kind === 'scene') return '✨';
+  if (a.kind === 'automation') return '⚙️';
   if (a.kind === 'climate') return '🌡️';
   if (/plug/i.test(a.event)) return '⚡';
   if (/water|smoke|gas/i.test(a.event)) return '⚠️';
@@ -2211,6 +2213,536 @@ function viewSceneEditor(id) {
   };
 }
 
+// ---------- AUTOMATIONS (More > Automations): "When → Only if → Do", run on the Pi by the bridge (1.1.0+) ----------
+// Saved in ha_automations; the bridge writes each one into Home Assistant as "Automation: <name>".
+// Safety: an automation can lock and close by itself, but unlocking / opening is only ever a question on your phone.
+const canAutomate = () => !!(S.me?.is_admin || S.me?.can_automate);
+const autoInfo = () => S.bridge?.auto_info || {};
+const autoReady = () => verAtLeast(S.bridge?.version, '1.1.0');
+const autoById = id => (S.automations || []).find(a => a.id === id);
+const AUTO_GROUPS = [['arrive', 'Arriving & leaving'], ['safety', 'Safety & reminders'], ['animals', 'Animals'], ['weather', 'Weather & power'], ['other', 'Other']];
+const allDevs = () => (S.devices || []).filter(d => d.enabled);
+const devById = id => (S.devices || []).find(d => d.entity_id === id);
+const devLabel = d => !d ? '' : isCar(d) ? `${carName()} — ${shortName(d)}` : devName(d);
+const nameOfId = id => devLabel(devById(id)) || String(id || '').replace(/^[a-z_]+\./, '').replace(/_/g, ' ') || '?';
+const minTxt = m => { m = +m || 0; return m >= 60 && m % 60 === 0 ? plural(m / 60, 'hour') : plural(m, 'minute'); };
+const daysTxt = d => { d = d || [0, 1, 2, 3, 4, 5, 6]; return d.length === 7 ? '' : d.length === 5 && !d.includes(0) && !d.includes(6) ? ' (weekdays)' : d.length === 2 && d.includes(0) && d.includes(6) ? ' (weekends)' : ` (${d.map(i => ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'][i]).join(', ')})`; };
+const presName = id => id === 'anyone' ? 'Anyone' : (autoInfo().presence || []).find(p => p.entity_id === id)?.name || nameOfId(id);
+const calName = id => (autoInfo().calendars || []).find(c => c.entity_id === id)?.name || nameOfId(id);
+const phoneName = p => (autoInfo().phones || []).find(x => x.service === p)?.name || p.replace(/^mobile_app_/, '').replace(/_/g, ' ');
+const unitOf = d => d?.kind === 'climate' ? '°' : /°/.test(d?.unit || '') ? '°' : d?.unit ? ` ${d.unit}` : '';
+// what "on" / "off" means for each kind of device
+function stateOpts(d) {
+  if (!d) return [['on', 'On'], ['off', 'Off']];
+  if (d.kind === 'cover') return [['open', 'Open'], ['closed', 'Closed']];
+  if (d.kind === 'lock') return [['locked', 'Locked'], ['unlocked', 'Unlocked']];
+  const dc = d.device_class || '';
+  if (d.kind === 'binary_sensor') {
+    if (dc === 'moisture') return [['on', 'Water detected'], ['off', 'Dry']];
+    if (['door', 'window', 'opening', 'garage_door'].includes(dc)) return [['on', 'Open'], ['off', 'Closed']];
+    if (dc === 'plug') return [['on', 'Plugged in'], ['off', 'Unplugged']];
+    if (['motion', 'occupancy', 'presence'].includes(dc)) return [['on', 'Motion'], ['off', 'No motion']];
+    if (['smoke', 'gas', 'safety', 'problem'].includes(dc)) return [['on', 'Alarm / problem'], ['off', 'Clear']];
+  }
+  return [['on', 'On'], ['off', 'Off']];
+}
+const stateWord = (id, v) => (stateOpts(devById(id)).find(o => o[0] === v) || [v, v])[1];
+
+// ---- plain-English descriptions ----
+function trigText(t) {
+  switch (t.type) {
+    case 'time': return `At ${fmt12(t.at)}${daysTxt(t.days)}`;
+    case 'sun': { const o = +t.offset || 0; return `${o ? `${Math.abs(o)} min ${o < 0 ? 'before' : 'after'} ${t.event}` : `At ${t.event}`}${daysTxt(t.days)}`; }
+    case 'presence':
+      if (t.who === 'first') return 'Someone gets home (nobody was home)';
+      if (t.who === 'last') return `Everyone has left${t.for_min ? ` for ${minTxt(t.for_min)}` : ''}`;
+      return `${presName(t.who)} ${t.to === 'away' ? 'leaves' : 'arrives'} home`;
+    case 'state': return `${nameOfId(t.entity)} becomes ${stateWord(t.entity, t.to)}${t.for_min ? ` for ${minTxt(t.for_min)}` : ''}`;
+    case 'reading': { const d = devById(t.entity); return `${nameOfId(t.entity)} goes ${t.op} ${t.value}${unitOf(d)}${t.for_min ? ` for ${minTxt(t.for_min)}` : ''}`; }
+    case 'camera': return t.what === 'doorbell' ? `${nameOfId(t.camera)} doorbell is pressed` : t.what === 'still' ? `No motion on ${nameOfId(t.camera)} for ${minTxt(t.for_min || 30)}` : `Motion on ${nameOfId(t.camera)}`;
+    case 'generator': return t.to === 'stopped' ? 'The generator stops (power is back)' : 'The generator starts (power is out)';
+    case 'surplus': return `Solar makes ${t.op === 'below' ? 'less' : 'more'} than the house uses by ${t.watts} W${t.for_min ? ` for ${minTxt(t.for_min)}` : ''}`;
+    case 'calendar': { const o = +t.offset || 0; return `${o ? `${minTxt(Math.abs(o))} before ` : ''}${t.contains ? `a “${t.contains}” event` : 'an event'} ${t.event === 'end' ? 'ends' : 'starts'} on ${calName(t.entity)}`; }
+  }
+  return t.type;
+}
+function condText(c) {
+  if (!c) return '';
+  switch (c.type) {
+    case 'sun': return c.is === 'light' ? "It's daylight" : "It's dark (sunset to sunrise)";
+    case 'time': return `${c.after && c.before ? `Between ${fmt12(c.after)} and ${fmt12(c.before)}` : c.after ? `After ${fmt12(c.after)}` : c.before ? `Before ${fmt12(c.before)}` : 'Only on certain days'}${daysTxt(c.days)}`;
+    case 'state': return `${nameOfId(c.entity)} is ${stateWord(c.entity, c.is)}`;
+    case 'reading': return `${nameOfId(c.entity)} is ${c.op} ${c.value}${unitOf(devById(c.entity))}`;
+    case 'presence': return c.who === 'someone' ? 'Someone is home' : c.who === 'nobody' ? 'Nobody is home' : `${presName(c.who)} is ${c.is === 'away' ? 'away' : 'home'}`;
+  }
+  return c.type;
+}
+function actText(s) {
+  const names = ids => { const n = (ids || []).map(nameOfId); return n.length > 3 ? `${n.slice(0, 3).join(', ')} +${n.length - 3} more` : n.join(', ') || 'nothing picked'; };
+  const to = list => (list || []).length ? ` → ${list.map(phoneName).join(', ')}` : '';
+  switch (s.type) {
+    case 'switch': return `Turn ${s.to === 'off' ? 'off' : 'on'} ${names(s.entities)}`;
+    case 'scene': { const sc = sceneById(s.scene_id); return sc ? `Scene: ${sc.name}${sc.mode === 'single' ? '' : s.btn === 'off' ? ' Off' : ' On'}` : 'Scene (deleted)'; }
+    case 'flash': return `Flash ${names(s.entities)} ${plural(s.times || 3, 'time')}`;
+    case 'thermostat': return `Set ${nameOfId(s.entity)}${s.temperature ? ` to ${s.temperature}°` : ''}${s.preset === 'eco' ? ' · Eco on' : s.preset === 'none' ? ' · Eco off' : ''}`;
+    case 'lock': return `Lock ${nameOfId(s.entity)}`;
+    case 'close': return `Close ${nameOfId(s.entity)}`;
+    case 'ask': return `Ask: “${s.question || `${s.what === 'unlock' ? 'Unlock' : 'Open'} ${nameOfId(s.entity)}?`}”${to(s.to)}`;
+    case 'alert': return `Alert: “${s.message || ''}”${s.button === 'close_garage' ? ' [Close garage]' : s.button === 'lock_doors' ? ' [Lock doors]' : ''}${to(s.to)}`;
+    case 'snapshot': return `Take a picture with ${nameOfId(s.camera)}`;
+    case 'wait': return `Wait ${minTxt(s.min)}`;
+    case 'check': return `Continue only if ${lowFirst(condText(s.cond))}`;
+  }
+  return s.type;
+}
+function autoSummary(a) {
+  const tr = (a.triggers || []).map(trigText), co = (a.conditions || []).map(condText), ac = (a.actions || []).map(actText);
+  return `When ${tr.map(lowFirst).join(', or ') || '…'}${co.length ? `, only if ${co.map(lowFirst).join(' and ')}` : ''}: ${ac.map(lowFirst).join(', then ') || '…'}.`;
+}
+// lower-case the first word when it's one of ours (not a device name like "Coop Temperature")
+function lowFirst(s) { return String(s).replace(/^(At|Someone|Everyone|Nobody|Motion|No|The|Solar|An?|Between|After|Before|Only|Anyone|It's|Turn|Alert|Wait|Set|Lock|Close|Flash|Ask|Take|Continue|Scene)\b/, w => w.toLowerCase()); }
+const hasAsk = a => (a.actions || []).some(s => s.type === 'ask');
+
+// ---- loading ----
+async function loadAutomations() {
+  const [a, m, r] = await Promise.all([
+    sb.from('ha_automations').select('*').order('created_at'),
+    sb.from('ha_automation_master').select('*').eq('id', 1).maybeSingle(),
+    sb.from('ha_automation_runs').select('automation_id, at, result, note').order('at', { ascending: false }).limit(400),
+  ]);
+  S.automations = a.error ? null : a.data;
+  S.autoMaster = m.error ? null : m.data || { enabled: true };
+  S.autoLast = new Map();
+  for (const x of r.error ? [] : r.data) if (!S.autoLast.has(x.automation_id)) S.autoLast.set(x.automation_id, x);
+}
+const masterOn = () => !!S.autoMaster?.enabled && !(S.autoMaster?.paused_until && Date.parse(S.autoMaster.paused_until) > Date.now());
+function autoProblem(a) { const l = S.autoLast?.get(a.id); return l && l.result === 'problem' && Date.parse(l.at) >= Date.parse(a.updated_at) - 5000 ? l.note : ''; }
+function autoNote() {
+  if (S.automations === null) return '<div class="card small">Automations aren\'t set up yet — run <b>supabase/017_automations.sql</b> in Supabase, then update the McDonald Home Bridge add-on to <b>1.1.0</b>.</div>';
+  if (!autoReady()) return `<div class="card small">⚠️ Update the <b>McDonald Home Bridge</b> add-on to <b>1.1.0</b> (Home Assistant → Settings → Apps → McDonald Home Bridge → Update). Until then automations are saved here but don't run.</div>`;
+  if (!bridgeOnline()) return '<div class="card small">⚠️ The house looks offline right now. Automations already saved keep running on the Pi; new changes reach it when it\'s back.</div>';
+  return '';
+}
+
+// ---- the list ----
+function viewAutomations() {
+  header('Automations', { backBtn: true }); tabs('more');
+  const draw = () => {
+    header('Automations', { backBtn: true, right: canAutomate() && S.automations ? '<a class="hdr-link" href="/automation/new">＋ New</a>' : '' });
+    const list = S.automations || [], m = S.autoMaster || {};
+    const paused = m.enabled && m.paused_until && Date.parse(m.paused_until) > Date.now();
+    const on = masterOn(), can = canAutomate();
+    const row = a => {
+      const last = S.autoLast?.get(a.id), prob = autoProblem(a);
+      return `<div class="locrow" style="grid-template-columns:1fr auto"><a href="/automation/${a.id}" style="color:inherit;text-decoration:none;min-width:0">
+        <div class="nm">${esc(a.name)}</div><div class="small muted">${esc(autoSummary(a))}</div>
+        <div class="row" style="gap:6px;margin-top:4px">${hasAsk(a) ? '<span class="pill">Asks first</span>' : ''}${prob ? '<span class="pill" style="background:#fde8e4;color:#9a2b12">⚠️ Needs a look</span>' : ''}
+        <span class="small muted">${!a.enabled ? 'Off' : last && last.result !== 'problem' ? `${last.result === 'test' ? 'Tested' : last.result === 'asked' ? 'Asked' : 'Ran'} ${esc(relTime(last.at))}` : "Hasn't run yet"}</span></div></a>
+        <button class="tgl" role="switch" aria-checked="${a.enabled}" aria-label="${esc(a.name)} on or off" data-en="${a.id}" ${can ? '' : 'disabled'}></button></div>`;
+    };
+    const groups = AUTO_GROUPS.map(([k, label]) => [label, list.filter(a => (a.grp || 'other') === k)]).filter(g => g[1].length);
+    view().innerHTML = `${autoNote()}
+      ${S.automations ? `<div class="card">
+        <div class="row" style="justify-content:space-between;flex-wrap:nowrap"><div><b>All automations</b><div class="small muted">${on ? `${list.filter(a => a.enabled).length} of ${list.length} on` : paused ? `Paused until ${esc(hm(m.paused_until))}${esc(dayWord(m.paused_until))}` : 'Off — nothing runs'}</div></div>
+        <button class="tgl" role="switch" id="amaster" aria-checked="${!!m.enabled}" aria-label="All automations on or off" ${can ? '' : 'disabled'}></button></div>
+        ${can && m.enabled ? `<div class="row" style="gap:8px">${paused ? '<button class="btn sm primary" id="aresume">Resume now</button>' : '<button class="btn sm" data-pause="60">Pause 1 hour</button><button class="btn sm" data-pause="morning">Pause until 6 am</button>'}</div>` : ''}
+        <p class="small muted" style="margin:0">Off or paused takes every automation out of Home Assistant within a few seconds, so nothing runs. Scene schedules, ${esc((S.heat || [])[0]?.name || 'Chicken Heat')}, routines and alerts aren't affected.</p></div>` : ''}
+      ${groups.map(([label, as]) => `<section class="hsec"><div class="lab">${esc(label)}</div><div class="card" style="padding:2px 14px"><div class="list">${as.map(row).join('')}</div></div></section>`).join('')}
+      ${(S.heat || []).length ? `<section class="hsec"><div class="lab">Built in</div><div class="card" style="padding:2px 14px"><div class="list">${(S.heat || []).map(h => `<a class="locrow" href="/heat"><div><div class="nm">🐔 ${esc(h.name)}</div><div class="small muted">${h.enabled ? `On below ${tdeg(h.on_below)} · off above ${tdeg(h.off_above)}` : 'By hand only'} · settings stay in ${esc(h.name)}</div></div><span class="muted">›</span></a>`).join('')}</div></div></section>` : ''}
+      ${S.automations && !list.length ? `<div class="card center"><p style="margin:0">No automations yet.</p>${can ? '<a class="btn primary" href="/automation/new">Start from an idea</a>' : ''}</div>` : ''}
+      ${!can && S.automations ? '<p class="small muted">Ask an admin to turn on <b>Can make automations</b> for you to change these.</p>' : ''}`;
+    $$('[data-en]').forEach(b => b.onclick = async () => {
+      const a = autoById(b.dataset.en); b.classList.add('busy');
+      try { const r = await run(sb.from('ha_automations').update({ enabled: !a.enabled }).eq('id', a.id).select().single()); Object.assign(a, r); toast(`${a.name} ${a.enabled ? 'on' : 'off'}`); } catch {}
+      draw();
+    });
+    const setMaster = async patch => {
+      try { S.autoMaster = await run(sb.from('ha_automation_master').update(patch).eq('id', 1).select().single()); } catch {}
+      toast(masterOn() ? 'Automations on' : S.autoMaster?.enabled ? 'Automations paused' : 'All automations off', 3000); draw();
+    };
+    const mb = $('#amaster'); if (mb) mb.onclick = () => setMaster({ enabled: !S.autoMaster?.enabled, paused_until: null });
+    const rs = $('#aresume'); if (rs) rs.onclick = () => setMaster({ paused_until: null });
+    $$('[data-pause]').forEach(b => b.onclick = () => {
+      const until = new Date();
+      if (b.dataset.pause === 'morning') { if (until.getHours() >= 6) until.setDate(until.getDate() + 1); until.setHours(6, 0, 0, 0); } else until.setMinutes(until.getMinutes() + 60);
+      setMaster({ paused_until: until.toISOString() });
+    });
+  };
+  view().innerHTML = '<p class="muted center">Loading…</p>';
+  Promise.all([loadAutomations(), loadDevices()]).then(draw).catch(() => draw());
+}
+
+// ---- ideas ----
+function autoFinders() {
+  const D = allDevs();
+  const txt = d => `${devLabel(d)} ${d.entity_id} ${d.ha_area || ''}`.toLowerCase();
+  const pick = (re, kinds, not) => D.filter(d => kinds.includes(d.kind) && re.test(txt(d)) && !(not && not.test(txt(d))));
+  const ids = l => l.map(d => d.entity_id);
+  const info = autoInfo();
+  return {
+    pick, ids, info,
+    cover: D.find(d => d.kind === 'cover'), lock: D.find(d => d.kind === 'lock'), climate: D.find(d => d.kind === 'climate' && !isCar(d)),
+    car: (info.presence || []).find(p => p.kind === 'car'),
+    doorbell: (info.cameras || []).find(c => c.doorbell),
+  };
+}
+const AUTO_IDEAS = [
+  { key: 'welcome', icon: '🏡', title: 'Welcome home after dark', sub: 'Car arrives → outside lights on, ask about the garage', make(f) {
+    const outside = f.ids(f.pick(/porch|yard|outside|string|cigar/, ['switch', 'light'], /camera/));
+    return { name: 'Welcome home after dark', grp: 'arrive',
+      triggers: [f.car ? { type: 'presence', who: f.car.entity_id, to: 'home' } : { type: 'presence', who: 'anyone', to: 'home' }],
+      conditions: [{ type: 'sun', is: 'dark' }],
+      actions: [{ type: 'switch', entities: outside, to: 'on' }, ...(f.cover && canUnlock() ? [{ type: 'ask', entity: f.cover.entity_id, what: 'open', wait_min: 10 }] : [])] }; } },
+  { key: 'gone', icon: '🔒', title: "Everyone's gone", sub: 'Last person leaves → lock up, lights off, thermostat Eco', make(f) {
+    return { name: "Everyone's gone", grp: 'arrive', triggers: [{ type: 'presence', who: 'last', to: 'away', for_min: 5 }], conditions: [],
+      actions: [{ type: 'switch', entities: f.ids(f.pick(/lamp|light/, ['switch', 'light'], /camera|chicken|heat|coop/)), to: 'off' },
+        ...(canUnlock() && f.lock ? [{ type: 'lock', entity: f.lock.entity_id }] : []), ...(canUnlock() && f.cover ? [{ type: 'close', entity: f.cover.entity_id }] : []),
+        ...(f.climate ? [{ type: 'thermostat', entity: f.climate.entity_id, preset: 'eco' }] : [])] }; } },
+  { key: 'bedtime', icon: '🌙', title: 'Bedtime door check', sub: '10:30 pm and the door is unlocked → alert with a Lock button', make(f) {
+    return { name: 'Bedtime door check', grp: 'safety', triggers: [{ type: 'time', at: '22:30', days: [0, 1, 2, 3, 4, 5, 6] }],
+      conditions: f.lock ? [{ type: 'state', entity: f.lock.entity_id, is: 'unlocked' }] : [],
+      actions: [{ type: 'alert', title: 'Bedtime check', message: `${f.lock ? devLabel(f.lock) : 'The front door'} is still unlocked.`, button: 'lock_doors' }] }; } },
+  { key: 'garage', icon: '🚗', title: 'Garage left open', sub: 'Open 20 minutes → alert with a Close button', make(f) {
+    return { name: 'Garage left open', grp: 'safety', triggers: f.cover ? [{ type: 'state', entity: f.cover.entity_id, to: 'open', for_min: 20 }] : [], conditions: [],
+      actions: [{ type: 'alert', title: 'Garage is still open', message: 'The garage has been open 20 minutes.', button: 'close_garage' }], cooldown_min: 60 }; } },
+  { key: 'leak', icon: '💧', title: 'Water leak', sub: 'A leak sensor gets wet → alert right away', make(f) {
+    return { name: 'Water leak', grp: 'safety', triggers: allDevs().filter(d => d.kind === 'binary_sensor' && d.device_class === 'moisture').map(d => ({ type: 'state', entity: d.entity_id, to: 'on' })), conditions: [],
+      actions: [{ type: 'alert', title: '💧 Water leak', message: 'A leak sensor found water. Check it now.' }], cooldown_min: 30 }; } },
+  { key: 'coop', icon: '🐔', title: 'Cold coop', sub: 'Coop below 20° and the heat is off → heat on, alert', make(f) {
+    const t = f.pick(/coop/, ['sensor'])[0], heat = f.pick(/chicken heat|heat lamp/, ['switch', 'light'])[0];
+    return { name: 'Cold coop', grp: 'animals', triggers: t ? [{ type: 'reading', entity: t.entity_id, op: 'below', value: 20 }] : [],
+      conditions: heat ? [{ type: 'state', entity: heat.entity_id, is: 'off' }] : [],
+      actions: [...(heat ? [{ type: 'switch', entities: [heat.entity_id], to: 'on' }] : []), { type: 'alert', message: 'Coop is [value]° — heat lamp on' }, { type: 'wait', min: 120 },
+        ...(t ? [{ type: 'check', cond: { type: 'reading', entity: t.entity_id, op: 'below', value: 20 } }] : []), { type: 'alert', message: 'Coop is still below 20° after 2 hours' }], cooldown_min: 30 }; } },
+  { key: 'laying', icon: '🥚', title: 'Winter laying light', sub: 'Coop light on early for about 14 hours of light', make(f) {
+    const l = f.pick(/coop/, ['switch', 'light'], /heat/)[0];
+    return { name: 'Winter laying light', grp: 'animals', triggers: [{ type: 'time', at: '04:30', days: [0, 1, 2, 3, 4, 5, 6] }], conditions: [],
+      actions: [{ type: 'switch', entities: l ? [l.entity_id] : [], to: 'on' }, { type: 'wait', min: 180 }, { type: 'switch', entities: l ? [l.entity_id] : [], to: 'off' }] }; } },
+  { key: 'doorbell', icon: '🔔', title: 'Doorbell flashes the shop', sub: 'Shop lights blink when the doorbell rings', make(f) {
+    return { name: 'Doorbell flashes the shop', grp: 'other', triggers: f.doorbell ? [{ type: 'camera', camera: f.doorbell.entity_id, what: 'doorbell' }] : [], conditions: [],
+      actions: [{ type: 'flash', entities: f.ids(f.pick(/shop/, ['switch', 'light'], /camera/)), times: 3 }] }; } },
+  { key: 'shopoff', icon: '🛠️', title: 'Shop lights off when empty', sub: 'No motion on the shop camera for 30 minutes', make(f) {
+    const cam = allDevs().find(d => d.kind === 'camera' && /shop/i.test(devLabel(d)));
+    return { name: 'Shop lights off when empty', grp: 'other', triggers: cam ? [{ type: 'camera', camera: cam.entity_id, what: 'still', for_min: 30 }] : [], conditions: [],
+      actions: [{ type: 'switch', entities: f.ids(f.pick(/shop/, ['switch', 'light'], /camera/)), to: 'off' }] }; } },
+  { key: 'solar', icon: '☀️', title: 'Charge the Tesla from solar', sub: 'Start charging when the panels make more than the house uses', make(f) {
+    const ch = carDevices().find(d => d.kind === 'switch' && /charg/i.test(shortName(d)));
+    return { name: 'Charge the Tesla from solar', grp: 'weather', triggers: [{ type: 'surplus', op: 'above', watts: 2000, for_min: 10 }], conditions: [{ type: 'sun', is: 'light' }],
+      actions: [{ type: 'switch', entities: ch ? [ch.entity_id] : [], to: 'on' }, { type: 'alert', message: 'Extra solar — the car started charging' }], cooldown_min: 120 }; } },
+  { key: 'generator', icon: '⚡', title: 'Running on generator', sub: 'Generator starts → extra plugs off to save fuel, alert', make() {
+    return { name: 'Running on generator', grp: 'weather', triggers: [{ type: 'generator', to: 'running' }], conditions: [],
+      actions: [{ type: 'switch', entities: [], to: 'off' }, { type: 'alert', message: 'On generator power — extra plugs turned off' }] }; } },
+  { key: 'wind', icon: '🌬️', title: 'High wind', sub: 'Wind over 35 mph and the garage is open → alert', make(f) {
+    const w = allDevs().filter(d => d.kind === 'sensor' && d.device_class === 'wind_speed'), g = w.find(d => /gust/i.test(d.entity_id)) || w[0];
+    return { name: 'High wind', grp: 'weather', triggers: g ? [{ type: 'reading', entity: g.entity_id, op: 'above', value: 35 }] : [],
+      conditions: f.cover ? [{ type: 'state', entity: f.cover.entity_id, is: 'open' }] : [],
+      actions: [{ type: 'alert', title: '🌬️ High wind', message: 'Wind is [value] and the garage is open.', button: 'close_garage' }], cooldown_min: 60 }; } },
+  { key: 'trip', icon: '🧳', title: 'Trip on the calendar', sub: 'A “trip” event starts → lock up, lights off, Eco', make(f) {
+    const cal = (f.info.calendars || [])[0];
+    return { name: 'Trip on the calendar', grp: 'arrive', triggers: cal ? [{ type: 'calendar', entity: cal.entity_id, event: 'start', contains: 'trip', offset: 0 }] : [], conditions: [],
+      actions: [{ type: 'switch', entities: f.ids(f.pick(/lamp|light/, ['switch', 'light'], /camera|chicken|heat|coop/)), to: 'off' },
+        ...(canUnlock() && f.lock ? [{ type: 'lock', entity: f.lock.entity_id }] : []), ...(f.climate ? [{ type: 'thermostat', entity: f.climate.entity_id, preset: 'eco' }] : [])] }; } },
+];
+function viewAutoIdeas() {
+  header('New automation', { backBtn: true }); tabs('more');
+  if (!canAutomate()) { view().innerHTML = '<div class="card">Ask an admin to turn on <b>Can make automations</b> for you.</div>'; return; }
+  view().innerHTML = `<p class="small muted" style="margin:0">Pick an idea and adjust it, or build one yourself.</p>
+    <a class="btn primary" href="/automation/new/edit">＋ Start from scratch</a>
+    <section class="hsec"><div class="lab">Ideas for your house</div><div class="card" style="padding:2px 14px"><div class="list">${AUTO_IDEAS.map(i =>
+      `<a class="locrow" href="/automation/new/edit?idea=${i.key}"><div><div class="nm">${i.icon} ${esc(i.title)}</div><div class="small muted">${esc(i.sub)}</div></div><span class="btn sm">Use</span></a>`).join('')}</div></div></section>`;
+}
+
+// ---- one automation: summary, history, run now ----
+function viewAutomation(id) {
+  header('Automation', { backBtn: true }); tabs('more');
+  const draw = runs => {
+    const a = autoById(id);
+    if (!a) { view().innerHTML = '<div class="card">That automation was deleted. <a href="/automations">See all automations</a></div>'; return; }
+    header(a.name, { backBtn: true, right: canAutomate() ? `<a class="hdr-link" href="/automation/${a.id}/edit">Edit</a>` : '' });
+    const prob = autoProblem(a), doors = (a.actions || []).some(s => ['lock', 'close', 'ask'].includes(s.type) || (s.type === 'alert' && s.button));
+    const R = { ran: ['Ran', '#0076B6'], test: ['Test run', '#0076B6'], asked: ['Asked', '#b7791f'], approved: ['You said yes', '#2f855a'], declined: ['You said no', '#5b6b78'], expired: ['No answer — expired', '#5b6b78'], problem: ['Problem', '#c2410c'] };
+    view().innerHTML = `${autoNote()}
+      <div class="card"><div class="row" style="justify-content:space-between;flex-wrap:nowrap"><b>${a.enabled ? (masterOn() ? 'On' : 'On, but all automations are paused') : 'Off'}</b>
+        <button class="tgl" role="switch" id="aen" aria-checked="${a.enabled}" aria-label="On or off" ${canAutomate() ? '' : 'disabled'}></button></div>
+        <div class="lab">In plain words</div><div>${esc(autoSummary(a))}</div>
+        ${a.cooldown_min ? `<div class="small muted">Won't run again for ${esc(minTxt(a.cooldown_min))} after it runs.</div>` : ''}</div>
+      ${prob ? `<div class="card small" style="border-color:#f0b9a8">⚠️ <b>Something isn't found:</b> ${esc(prob)}. Edit it and pick the device again.</div>` : ''}
+      ${doors ? '<div class="card small">🔒 Automations can lock the door and close the garage on their own, but never unlock or open them — for that they only ask on your phone, and the button stops working after a few minutes.</div>' : ''}
+      ${canAutomate() ? `<div class="row" style="gap:8px"><button class="btn primary grow" id="arun">Run now</button><button class="btn grow" id="adup">Duplicate</button><button class="btn danger" id="adel">Delete</button></div>
+        <p class="small muted" style="margin:0">Run now does the steps right away, skipping “Only if”.</p>` : ''}
+      <section class="hsec"><div class="lab">What it did</div><div class="card" style="padding:2px 14px"><div class="list">${(runs || []).map(r => `<div class="actrow" style="display:flex;gap:10px;padding:9px 0;border-bottom:1px solid var(--line)"><span style="width:10px;height:10px;border-radius:50%;margin-top:6px;flex:none;background:${(R[r.result] || R.ran)[1]}"></span><div class="grow" style="min-width:0"><b>${(R[r.result] || R.ran)[0]}</b> · <span class="small muted">${esc(dayName(r.at))} ${esc(hm(r.at))}</span>${r.note ? `<div class="small muted">${esc(r.note)}</div>` : ''}</div></div>`).join('') || '<p class="small muted">Nothing yet.</p>'}</div></div></section>`;
+    const en = $('#aen'); if (en) en.onclick = async () => { en.classList.add('busy'); try { Object.assign(a, await run(sb.from('ha_automations').update({ enabled: !a.enabled }).eq('id', a.id).select().single())); } catch {} draw(runs); };
+    const rb = $('#arun'); if (rb) rb.onclick = async () => { rb.disabled = true; rb.textContent = 'Running…'; await autoRunNow(a); rb.disabled = false; rb.textContent = 'Run now'; load(); };
+    const du = $('#adup'); if (du) du.onclick = async () => {
+      const row = { name: `${a.name} (copy)`.slice(0, 60), grp: a.grp, icon: a.icon, enabled: false, triggers: a.triggers, conditions: a.conditions, actions: a.actions, cooldown_min: a.cooldown_min };
+      try { const c = await run(sb.from('ha_automations').insert(row).select().single()); S.automations.push(c); toast('Copied — it starts off'); go(`/automation/${c.id}/edit`); } catch {}
+    };
+    const dl = $('#adel'); if (dl) dl.onclick = async () => {
+      if (!confirm(`Delete “${a.name}”? It's taken out of Home Assistant within a few seconds.`)) return;
+      await run(sb.from('ha_automations').delete().eq('id', a.id)); S.automations = S.automations.filter(x => x.id !== a.id); toast('Deleted'); go('/automations', true);
+    };
+  };
+  const load = async () => {
+    const [, r] = await Promise.all([loadAutomations(), sb.from('ha_automation_runs').select('*').eq('automation_id', id).order('at', { ascending: false }).limit(40)]);
+    draw(r.error ? [] : r.data);
+  };
+  view().innerHTML = '<p class="muted center">Loading…</p>';
+  (S.devices?.length ? Promise.resolve() : loadDevices()).then(load).catch(() => draw([]));
+}
+async function autoRunNow(a, skip = true) {
+  if (!autoReady()) { toast('Update the bridge add-on to 1.1.0 first', 4000); return false; }
+  if (!bridgeOnline()) toast('The house looks offline — trying anyway…', 3000);
+  let since;
+  try { const r = await run(sb.from('ha_automations').update({ run_request: { skip_conditions: skip } }).eq('id', a.id).select('run_request').single()); since = Date.parse(r.run_request.at); } catch { return false; }
+  for (let i = 0; i < 30; i++) {
+    await sleep(1000);
+    const { data } = await sb.from('ha_automations').select('run_result').eq('id', a.id).maybeSingle();
+    const res = data?.run_result;
+    if (res?.at && Date.parse(res.at) >= since - 2000) { toast(res.ok ? `${a.name}: ${res.text}` : `Didn't run: ${res.text}`, 4500); return res.ok; }
+  }
+  toast('No answer from the house yet — it may be offline', 4000); return false;
+}
+
+// ---- the builder: When → Only if → Do ----
+const TRIG_TYPES = [
+  ['Time & sun', [['time', 'At a set time', 'Pick days of the week'], ['sun', 'Sunrise or sunset', 'Plus or minus minutes']]],
+  ['People & the car', [['presence', 'Someone arrives or leaves', 'A person, the car, the first one home or the last one out']]],
+  ['Readings & devices', [['reading', 'A reading goes above or below', 'Coop, freezer, humidor, boiler, outside, wind, power…'], ['state', 'A device changes', 'Garage, door lock, lights, plugs, leak sensor, car plug…']]],
+  ['Cameras', [['camera', 'Camera motion or doorbell', 'Motion, no motion for a while, or the doorbell']]],
+  ['Power & calendar', [['generator', 'Generator starts or stops', ''], ['surplus', 'Solar makes more than the house uses', ''], ['calendar', 'A calendar event starts or ends', 'e.g. a trip']]],
+];
+const COND_TYPES = [['Only if', [['sun', "It's dark / it's daylight", ''], ['time', 'Between certain times / days', ''], ['state', 'A device is on, off, open, locked…', ''], ['reading', 'A reading is above or below', ''], ['presence', 'Someone / nobody is home', '']]]];
+const ACT_TYPES = () => [
+  ['Lights & switches', [['switch', 'Turn lights or plugs on or off', ''], ['scene', 'Run a scene', ''], ['flash', 'Flash lights', 'Good for the doorbell']]],
+  ['House', [['thermostat', 'Set the thermostat', 'Temperature or Eco'], ...(canUnlock() ? [['lock', 'Lock a door', ''], ['close', 'Close the garage', ''], ['ask', 'Ask me to open or unlock', 'A phone alert with a button — never opens by itself']] : [])]],
+  ['Tell me', [['alert', 'Send a phone alert', ''], ['snapshot', 'Take a camera picture', '']]],
+  ['Timing', [['wait', 'Wait', ''], ['check', 'Continue only if…', 'Check again after waiting']]],
+];
+const AUTO_DEFAULT = { time: { at: '07:00', days: [0, 1, 2, 3, 4, 5, 6] }, sun: { event: 'sunset', offset: 0, days: [0, 1, 2, 3, 4, 5, 6] }, presence: { who: 'anyone', to: 'home' },
+  reading: { op: 'below', value: 32 }, state: {}, camera: { what: 'motion' }, generator: { to: 'running' }, surplus: { op: 'above', watts: 1500, for_min: 10 }, calendar: { event: 'start', offset: 0 },
+  switch: { entities: [], to: 'on' }, scene: { btn: 'on' }, flash: { entities: [], times: 3 }, thermostat: { preset: 'keep' }, alert: { message: '' }, ask: { wait_min: 10 }, wait: { min: 30 }, check: { cond: { type: 'sun', is: 'dark' } } };
+
+// small form helpers for the item sheets
+function devSelect(id, list, val, none = 'Pick one…') {
+  const groups = new Map();
+  for (const d of [...list].sort((a, b) => devLabel(a).localeCompare(devLabel(b)))) { const p = isCar(d) ? carName() : placeName(d); if (!groups.has(p)) groups.set(p, []); groups.get(p).push(d); }
+  return `<select id="${id}"><option value="">${esc(none)}</option>${[...groups].sort((a, b) => a[0].localeCompare(b[0])).map(([p, ds]) => `<optgroup label="${esc(p)}">${ds.map(d =>
+    `<option value="${esc(d.entity_id)}" ${d.entity_id === val ? 'selected' : ''}>${esc(devLabel(d))}${d.kind === 'sensor' && d.state != null ? ` (${esc(devValue(d).text)})` : ''}</option>`).join('')}</optgroup>`).join('')}</select>`;
+}
+const optSel = (id, opts, val) => `<select id="${id}">${opts.map(([v, l]) => `<option value="${esc(v)}" ${String(v) === String(val ?? '') ? 'selected' : ''}>${esc(l)}</option>`).join('')}</select>`;
+const dayChips = d => `<div class="row" style="gap:6px" id="fdays">${DAY_LETTERS.map((L, i) => `<button type="button" class="chip day" data-fd="${i}" aria-pressed="${(d || [0, 1, 2, 3, 4, 5, 6]).includes(i)}" aria-label="${['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'][i]}">${L}</button>`).join('')}</div>`;
+const readDays = s => $$('[data-fd]', s).filter(b => b.getAttribute('aria-pressed') === 'true').map(b => +b.dataset.fd);
+const forSel = (val, label = 'For at least') => `<label class="f">${label}${optSel('ffor', [[0, 'Right away'], [1, '1 minute'], [5, '5 minutes'], [10, '10 minutes'], [15, '15 minutes'], [20, '20 minutes'], [30, '30 minutes'], [45, '45 minutes'], [60, '1 hour'], [120, '2 hours']], val || 0)}</label>`;
+const numVal = (s, id) => { const v = parseFloat($(`#${id}`, s)?.value); return Number.isFinite(v) ? v : null; };
+const phoneChips = sel => { const ph = autoInfo().phones || []; return ph.length > 1 ? `<div class="lab">Send to</div><div class="chips" style="flex-wrap:wrap">${ph.map(p => `<button type="button" class="chip" data-ph="${esc(p.service)}" aria-pressed="${(sel || []).includes(p.service)}">${esc(p.name)}</button>`).join('')}</div><span class="small muted">None picked = the usual alert phones.</span>` : ''; };
+const readPhones = s => $$('[data-ph]', s).filter(b => b.getAttribute('aria-pressed') === 'true').map(b => b.dataset.ph);
+const numericDevs = () => allDevs().filter(d => (d.kind === 'sensor' && d.device_class !== 'timestamp' && !isNaN(parseFloat(d.state))) || (d.kind === 'climate' && !isCar(d)));
+const stateDevs = () => allDevs().filter(d => ['switch', 'light', 'cover', 'lock', 'binary_sensor'].includes(d.kind));
+const switchDevs = () => allDevs().filter(d => ['switch', 'light'].includes(d.kind) && !isSetting(d) && !isSprinkler(d) && (!isCar(d) || /charg|climate|defrost|seat|steering/i.test(shortName(d))));
+
+// the fields for one item; returns { html, after(sheet), read(sheet) → item | 'error text' }
+function itemForm(kind, it) {
+  const T = it.type, P = autoInfo().presence || [];
+  const stateRow = (devId, val, label) => `<label class="f">${label}<span id="fstwrap">${optSel('fst', stateOpts(devById(devId)), val)}</span></label>`;
+  const wireState = s => { const d = $('#fdev', s); if (d) d.onchange = () => { const w = $('#fstwrap', s); if (w) w.innerHTML = optSel('fst', stateOpts(devById(d.value)), ''); }; };
+  const multi = (ids, q = '') => {
+    const t = norm(q), sel = new Set(ids || []);
+    const list = switchDevs().filter(d => sel.has(d.entity_id) || !t || norm(devLabel(d) + ' ' + placeName(d)).includes(t));
+    return list.sort((a, b) => devLabel(a).localeCompare(devLabel(b))).map(d => `<label class="chk" style="min-height:40px"><input type="checkbox" data-ms="${esc(d.entity_id)}" ${sel.has(d.entity_id) ? 'checked' : ''}> ${esc(devLabel(d))} <span class="small muted">${esc(isCar(d) ? '' : placeName(d))}</span></label>`).join('') || '<p class="small muted">Nothing matches.</p>';
+  };
+  const multiBlock = ids => `<input type="search" id="fq" placeholder="Search lights and plugs…"><div id="fms" style="max-height:40vh;overflow:auto;display:flex;flex-direction:column">${multi(ids)}</div>`;
+  const wireMulti = s => { let chosen = new Set(it.entities || []); const box = $('#fms', s);
+    const wire = () => $$('[data-ms]', box).forEach(c => c.onchange = () => { c.checked ? chosen.add(c.dataset.ms) : chosen.delete(c.dataset.ms); });
+    $('#fq', s).oninput = e => { box.innerHTML = multi([...chosen], e.target.value); wire(); }; wire(); s._chosen = () => [...chosen]; };
+  const condForm = c => itemForm('cond', c);
+  if (kind === 'cond' && T === 'sun') return { html: optSel('fis', [['dark', "It's dark (sunset to sunrise)"], ['light', "It's daylight"]], it.is), read: s => ({ type: T, is: $('#fis', s).value }) };
+  if (kind === 'cond' && T === 'time') return condTimeForm(it);
+  switch (T) {
+    // --- When
+    case 'time': return { html: `<label class="f">Time<input type="time" id="fat" value="${esc(it.at || '07:00')}"></label>${dayChips(it.days)}`,
+      read: s => { const d = readDays(s); return !$('#fat', s).value ? 'Pick a time' : !d.length ? 'Pick at least one day' : { type: T, at: $('#fat', s).value, days: d }; } };
+    case 'sun': return { html: `<label class="f">When${optSel('fev', [['sunset', 'Sunset'], ['sunrise', 'Sunrise']], it.event)}</label>
+        <label class="f">Offset${optSel('foff', [-120, -90, -60, -45, -30, -15, 0, 15, 30, 45, 60, 90, 120].map(m => [m, m === 0 ? 'Right at that time' : `${Math.abs(m)} min ${m < 0 ? 'before' : 'after'}`]), it.offset || 0)}</label>${dayChips(it.days)}`,
+      read: s => { const d = readDays(s); return !d.length ? 'Pick at least one day' : { type: T, event: $('#fev', s).value, offset: +$('#foff', s).value, days: d }; } };
+    case 'presence': {
+      if (kind === 'cond') return { html: `<label class="f">Who${optSel('fwho', [['someone', 'Someone'], ['nobody', 'Nobody'], ...P.map(p => [p.entity_id, p.name])], it.who)}</label>
+          <label class="f">Is${optSel('fis', [['home', 'Home'], ['away', 'Away']], it.is)}</label><span class="small muted">“Is” only matters for one person or the car.</span>`,
+        read: s => ({ type: T, who: $('#fwho', s).value, is: $('#fis', s).value }) };
+      return { html: `${P.length ? '' : '<p class="small muted">No people or car found in Home Assistant yet. Install the Home Assistant Companion app on each phone (it adds a person), and Teslemetry adds the car.</p>'}
+          <label class="f">Who${optSel('fwho', [...P.map(p => [p.entity_id, `${p.name}${p.kind === 'car' ? ' (car)' : ''}`]), ['anyone', 'Anyone'], ['first', 'The first one home (nobody was home)'], ['last', 'The last one out (everyone has left)']], it.who)}</label>
+          <label class="f">Does what${optSel('fto', [['home', 'Arrives home'], ['away', 'Leaves home']], it.to)}</label>${forSel(it.for_min, 'And stays that way for')}`,
+        read: s => { const who = $('#fwho', s).value; return { type: T, who, to: who === 'first' ? 'home' : who === 'last' ? 'away' : $('#fto', s).value, for_min: +$('#ffor', s).value || 0 }; } };
+    }
+    case 'state': {
+      const v = kind === 'cond' ? it.is : it.to;
+      return { html: `<label class="f">Device${devSelect('fdev', stateDevs(), it.entity)}</label>${stateRow(it.entity, v, kind === 'cond' ? 'Is' : 'Becomes')}${kind === 'cond' ? '' : forSel(it.for_min)}`, after: wireState,
+        read: s => { const e = $('#fdev', s).value; if (!e) return 'Pick a device'; const st = $('#fst', s).value; return kind === 'cond' ? { type: T, entity: e, is: st } : { type: T, entity: e, to: st, for_min: +$('#ffor', s).value || 0 }; } };
+    }
+    case 'reading': return { html: `<label class="f">Reading${devSelect('fdev', numericDevs(), it.entity)}</label>
+        <div class="row" style="gap:8px;flex-wrap:nowrap">${optSel('fop', [['below', 'Below'], ['above', 'Above']], it.op)}<input type="number" id="fval" inputmode="decimal" step="any" value="${esc(it.value ?? '')}" style="max-width:130px"></div>${kind === 'cond' ? '' : forSel(it.for_min)}`,
+      read: s => { const e = $('#fdev', s).value, v = numVal(s, 'fval'); if (!e) return 'Pick a reading'; if (v == null) return 'Enter a number';
+        return { type: T, entity: e, op: $('#fop', s).value, value: v, ...(kind === 'cond' ? {} : { for_min: +$('#ffor', s).value || 0 }) }; } };
+    case 'camera': {
+      const cams = (autoInfo().cameras || []).filter(c => c.motion || c.doorbell).map(c => devById(c.entity_id)).filter(Boolean);
+      return { html: `${cams.length ? '' : '<p class="small muted">No cameras with motion found yet (the bridge 1.1.0 reports them).</p>'}<label class="f">Camera${devSelect('fdev', cams, it.camera)}</label>
+          <label class="f">When there's${optSel('fwhat', [['motion', 'Motion'], ['still', 'No motion for a while'], ['doorbell', 'A doorbell press']], it.what)}</label>
+          <label class="f">No motion for${optSel('fmin', [[10, '10 minutes'], [15, '15 minutes'], [30, '30 minutes'], [45, '45 minutes'], [60, '1 hour'], [120, '2 hours']], it.for_min || 30)}</label>`,
+        read: s => { const c = $('#fdev', s).value; if (!c) return 'Pick a camera'; const w = $('#fwhat', s).value;
+          if (w === 'doorbell' && !(autoInfo().cameras || []).find(x => x.entity_id === c)?.doorbell) return "That camera doesn't have a doorbell";
+          return { type: T, camera: c, what: w, ...(w === 'still' ? { for_min: +$('#fmin', s).value } : {}) }; } };
+    }
+    case 'generator': return { html: optSel('fto', [['running', 'Starts running (power is out)'], ['stopped', 'Stops (back to Ready)']], it.to), read: s => ({ type: T, to: $('#fto', s).value }) };
+    case 'surplus': return { html: `<label class="f">Solar makes${optSel('fop', [['above', 'More than the house uses, by at least'], ['below', 'Less than the house uses, by']], it.op)}</label>
+        <label class="f">Watts<input type="number" id="fw" inputmode="numeric" value="${esc(it.watts ?? 1500)}"></label>${forSel(it.for_min ?? 10)}
+        <span class="small muted">Uses the SolarEdge inverters and Sense. The shop subpanel isn't in Sense, so this is close, not exact.</span>`,
+      read: s => { const w = numVal(s, 'fw'); return !w || w < 50 ? 'Enter at least 50 watts' : { type: T, op: $('#fop', s).value, watts: Math.round(w), for_min: +$('#ffor', s).value || 0 }; } };
+    case 'calendar': {
+      const C = autoInfo().calendars || [];
+      return { html: `${C.length ? '' : '<p class="small muted">No calendars in Home Assistant yet. Add the Google Calendar integration there (Settings → Devices &amp; services), then they show up here.</p>'}
+          <label class="f">Calendar${optSel('fcal', [['', 'Pick one…'], ...C.map(c => [c.entity_id, c.name])], it.entity)}</label>
+          <label class="f">When an event${optSel('fev', [['start', 'Starts'], ['end', 'Ends']], it.event)}</label>
+          <label class="f">How early${optSel('foff', [[0, 'Right then'], [-15, '15 minutes before'], [-60, '1 hour before'], [-180, '3 hours before'], [-1440, 'A day before']], it.offset || 0)}</label>
+          <label class="f">Only events with this word (optional)<input id="fkw" value="${esc(it.contains || '')}" placeholder="trip" maxlength="40"></label>`,
+        read: s => { const c = $('#fcal', s).value; return !c ? 'Pick a calendar' : { type: T, entity: c, event: $('#fev', s).value, offset: +$('#foff', s).value, contains: $('#fkw', s).value.trim().replace(/[^\w ]/g, '').slice(0, 40) }; } };
+    }
+    // --- Do
+    case 'switch': return { html: `<label class="f">Turn${optSel('fto', [['on', 'On'], ['off', 'Off']], it.to)}</label>${multiBlock(it.entities)}`, after: wireMulti,
+      read: s => { const e = s._chosen(); return !e.length ? 'Pick at least one light or plug' : { type: T, entities: e, to: $('#fto', s).value }; } };
+    case 'flash': return { html: `<label class="f">How many times${optSel('ftimes', [[2, '2'], [3, '3'], [5, '5'], [8, '8']], it.times || 3)}</label>${multiBlock(it.entities)}`, after: wireMulti,
+      read: s => { const e = s._chosen(); return !e.length ? 'Pick at least one light' : { type: T, entities: e, times: +$('#ftimes', s).value }; } };
+    case 'scene': {
+      const L = sortedScenes();
+      return { html: `<label class="f">Scene${optSel('fsc', [['', 'Pick one…'], ...L.map(x => [x.id, x.name])], it.scene_id)}</label><label class="f">Button${optSel('fbtn', [['on', 'On (or Run)'], ['off', 'Off']], it.btn)}</label>`,
+        read: s => { const id = $('#fsc', s).value; return !id ? 'Pick a scene' : { type: T, scene_id: id, btn: sceneById(id)?.mode === 'single' ? 'run' : $('#fbtn', s).value }; } };
+    }
+    case 'thermostat': return { html: `<label class="f">Thermostat${devSelect('fdev', allDevs().filter(d => d.kind === 'climate' && !isCar(d)), it.entity)}</label>
+        <label class="f">Temperature (optional)<input type="number" id="ft" inputmode="numeric" min="40" max="90" value="${esc(it.temperature ?? '')}" placeholder="leave as is"></label>
+        <label class="f">Eco${optSel('fpre', [['keep', 'Leave as is'], ['eco', 'Eco on'], ['none', 'Eco off']], it.preset || 'keep')}</label>`,
+      read: s => { const e = $('#fdev', s).value, t = numVal(s, 'ft'), p = $('#fpre', s).value; if (!e) return 'Pick the thermostat'; if (t != null && (t < 40 || t > 90)) return 'Pick 40–90°';
+        if (t == null && p === 'keep') return 'Set a temperature or Eco'; return { type: T, entity: e, ...(t != null ? { temperature: Math.round(t) } : {}), ...(p !== 'keep' ? { preset: p } : {}) }; } };
+    case 'lock': case 'close': return { html: `<label class="f">${T === 'lock' ? 'Lock' : 'Close'}${devSelect('fdev', allDevs().filter(d => d.kind === (T === 'lock' ? 'lock' : 'cover')), it.entity)}</label>`,
+      read: s => { const e = $('#fdev', s).value; return !e ? 'Pick one' : { type: T, entity: e }; } };
+    case 'ask': return { html: `<p class="small muted" style="margin:0">Sends a phone alert with a button. Nothing opens unless someone taps it, and the button stops working after the time below.</p>
+        <label class="f">Open or unlock${devSelect('fdev', allDevs().filter(d => ['lock', 'cover'].includes(d.kind)), it.entity)}</label>
+        <label class="f">Question (optional)<input id="fq2" value="${esc(it.question || '')}" maxlength="120" placeholder="Open the garage?"></label>
+        <label class="f">Button works for${optSel('fwait', [[2, '2 minutes'], [5, '5 minutes'], [10, '10 minutes'], [15, '15 minutes'], [30, '30 minutes']], it.wait_min || 10)}</label>${phoneChips(it.to)}`,
+      read: s => { const e = $('#fdev', s).value; if (!e) return 'Pick the door or garage';
+        return { type: T, entity: e, what: devById(e)?.kind === 'lock' ? 'unlock' : 'open', question: $('#fq2', s).value.trim(), wait_min: +$('#fwait', s).value, to: readPhones(s) }; } };
+    case 'alert': {
+      const btns = [['', 'No button'], ...(allDevs().some(d => d.kind === 'cover') ? [['close_garage', 'Close garage']] : []), ...(allDevs().some(d => d.kind === 'lock') ? [['lock_doors', 'Lock doors']] : [])];
+      return { html: `<label class="f">Title (optional)<input id="fti" value="${esc(it.title || '')}" maxlength="80" placeholder="${esc('the automation\'s name')}"></label>
+          <label class="f">Message<textarea id="fmsg" rows="3" maxlength="300">${esc(it.message || '')}</textarea></label>
+          <span class="small muted">Type <b>[value]</b> for the reading that started it (like 19°), <b>[time]</b> for the time.</span>
+          <label class="f">Button on the alert${optSel('fbtn', btns, it.button || '')}</label>${phoneChips(it.to)}`,
+        read: s => { const m = $('#fmsg', s).value.trim(); return !m ? 'Type a message' : { type: T, title: $('#fti', s).value.trim(), message: m, ...($('#fbtn', s).value ? { button: $('#fbtn', s).value } : {}), to: readPhones(s) }; } };
+    }
+    case 'snapshot': return { html: `<label class="f">Camera${devSelect('fdev', allDevs().filter(d => d.kind === 'camera'), it.camera)}</label><span class="small muted">The picture shows on that camera in the app.</span>`,
+      read: s => { const c = $('#fdev', s).value; return !c ? 'Pick a camera' : { type: T, camera: c }; } };
+    case 'wait': return { html: `<label class="f">Wait${optSel('fmin', [[1, '1 minute'], [5, '5 minutes'], [10, '10 minutes'], [15, '15 minutes'], [30, '30 minutes'], [45, '45 minutes'], [60, '1 hour'], [90, '1½ hours'], [120, '2 hours'], [180, '3 hours'], [240, '4 hours'], [360, '6 hours'], [480, '8 hours'], [720, '12 hours']], it.min || 30)}</label>`,
+      read: s => ({ type: T, min: +$('#fmin', s).value }) };
+    case 'check': {
+      const c = it.cond || { type: 'sun', is: 'dark' }, inner = condForm(c);
+      return { html: `<p class="small muted" style="margin:0">If this isn't true, the steps after it are skipped.</p><label class="f">Check${optSel('fct', COND_TYPES[0][1].map(([k, l]) => [k, l]), c.type)}</label><div id="fcin">${inner.html}</div>`,
+        after: s => { inner.after?.(s); $('#fct', s).onchange = e => { const f2 = condForm({ type: e.target.value, ...AUTO_DEFAULT[e.target.value] }); $('#fcin', s).innerHTML = f2.html; f2.after?.(s); s._inner = f2; }; s._inner = inner; },
+        read: s => { const r = s._inner.read(s); return typeof r === 'string' ? r : { type: T, cond: r }; } };
+    }
+  }
+  return { html: '<p class="muted">Unknown item.</p>', read: () => 'Unknown item' };
+}
+function condTimeForm(it) {
+  return { html: `<div class="row" style="gap:8px;flex-wrap:nowrap"><label class="f grow">After<input type="time" id="faf" value="${esc(it.after || '')}"></label><label class="f grow">Before<input type="time" id="fbf" value="${esc(it.before || '')}"></label></div>${dayChips(it.days)}<span class="small muted">Leave a time empty to only use the days. “After 9 pm, before 6 am” runs overnight.</span>`,
+    read: s => { const d = readDays(s), af = $('#faf', s).value, bf = $('#fbf', s).value; if (!d.length) return 'Pick at least one day'; if (!af && !bf && d.length === 7) return 'Pick a time or some days';
+      return { type: 'time', ...(af ? { after: af } : {}), ...(bf ? { before: bf } : {}), days: d }; } };
+}
+// sheet: pick a type, then fill it in
+function openTypePicker(kind, onPick) {
+  const groups = kind === 'trig' ? TRIG_TYPES : kind === 'cond' ? COND_TYPES : ACT_TYPES();
+  const s = sheet(`<h3>${kind === 'trig' ? 'Start when…' : kind === 'cond' ? 'Only if…' : 'Then do…'}</h3>${groups.map(([g, list]) => `<div class="lab">${esc(g)}</div><div class="card" style="padding:2px 14px"><div class="list">${list.map(([k, l, sub]) =>
+    `<button class="locrow" style="width:100%;border:0;background:none;text-align:left;cursor:pointer;font:inherit" data-ty="${k}"><div><div class="nm">${esc(l)}</div>${sub ? `<div class="small muted">${esc(sub)}</div>` : ''}</div><span class="muted">›</span></button>`).join('')}</div></div>`).join('')}`);
+  $$('[data-ty]', s).forEach(b => b.onclick = () => onPick({ type: b.dataset.ty, ...structuredClone(AUTO_DEFAULT[b.dataset.ty] || {}) }));
+}
+function openItemSheet(kind, item, onSave, onDelete) {
+  const f = itemForm(kind, item);
+  const title = kind === 'trig' ? 'When' : kind === 'cond' ? 'Only if' : 'Step';
+  const s = sheet(`<h3>${title}</h3>${f.html}<div class="row" style="gap:8px"><button class="btn primary grow" id="fok">Done</button>${onDelete ? '<button class="btn danger" id="fdel">Remove</button>' : ''}</div>`);
+  $$('[data-fd]', s).forEach(b => b.onclick = () => b.setAttribute('aria-pressed', String(b.getAttribute('aria-pressed') !== 'true')));
+  $$('[data-ph]', s).forEach(b => b.onclick = () => b.setAttribute('aria-pressed', String(b.getAttribute('aria-pressed') !== 'true')));
+  f.after?.(s);
+  // the "check" step swaps its inner form, so its day / phone chips are wired after each swap
+  s.addEventListener('click', e => { const b = e.target.closest('[data-fd]'); if (b && !b.onclick) b.setAttribute('aria-pressed', String(b.getAttribute('aria-pressed') !== 'true')); });
+  $('#fok', s).onclick = () => { const r = f.read(s); if (typeof r === 'string') return toast(r); closeSheet(); onSave(r); };
+  const d = $('#fdel', s); if (d) d.onclick = () => { closeSheet(); onDelete(); };
+}
+function viewAutoEdit(id, params) {
+  const isNew = id === 'new';
+  header(isNew ? 'New automation' : 'Edit automation', { backBtn: true }); tabs('more');
+  if (!canAutomate()) { view().innerHTML = '<div class="card">Ask an admin to turn on <b>Can make automations</b> for you.</div>'; return; }
+  const start = () => {
+    if (!S.automations) { view().innerHTML = autoNote(); return; }
+    const ex = isNew ? null : autoById(id);
+    if (!isNew && !ex) { view().innerHTML = '<div class="card">That automation was deleted.</div>'; return; }
+    const idea = isNew && AUTO_IDEAS.find(i => i.key === params?.get('idea'));
+    const a = ex ? structuredClone(ex) : { name: '', grp: 'other', enabled: true, triggers: [], conditions: [], actions: [], cooldown_min: 0, ...(idea ? idea.make(autoFinders()) : {}) };
+    a.cooldown_min = a.cooldown_min || 0;
+    let dirty = !!idea;
+    const rowsOf = (list, kind, text) => list.map((x, i) => `<div class="erow" style="gap:6px"><button class="grow" data-edit="${kind}:${i}" style="border:0;background:var(--surface-2);border-radius:10px;padding:10px 12px;text-align:left;font:inherit;color:inherit;cursor:pointer;min-height:44px">${esc(text(x))} <span class="muted">›</span></button>
+      ${kind === 'act' && list.length > 1 ? `<button class="btn sm" data-up="${i}" aria-label="Move up" ${i === 0 ? 'disabled' : ''}>↑</button><button class="btn sm" data-down="${i}" aria-label="Move down" ${i === list.length - 1 ? 'disabled' : ''}>↓</button>` : ''}</div>`).join('');
+    const draw = () => {
+      view().innerHTML = `${autoNote()}
+        <label class="f">Name<input id="aname" value="${esc(a.name)}" maxlength="60" placeholder="e.g. Cold coop"></label>
+        <label class="f">Group${optSel('agrp', AUTO_GROUPS, a.grp)}</label>
+        <section class="card"><div class="row" style="justify-content:space-between"><div><b>1 · When</b><div class="small muted">Any one of these starts it</div></div></div>
+          ${rowsOf(a.triggers, 'trig', trigText)}<button class="btn sm" id="addtrig">＋ ${a.triggers.length ? 'Add another trigger' : 'Add a trigger'}</button></section>
+        <section class="card"><div><b>2 · Only if</b><div class="small muted">All of these must be true · optional</div></div>
+          ${rowsOf(a.conditions, 'cond', condText)}<button class="btn sm" id="addcond">＋ Add condition</button></section>
+        <section class="card"><div><b>3 · Do</b><div class="small muted">In this order</div></div>
+          ${rowsOf(a.actions, 'act', actText)}<button class="btn sm" id="addact">＋ Add step</button></section>
+        <section class="card"><b>Options</b><label class="f">Don't run again for${optSel('acool', [[0, 'No wait'], [5, '5 minutes'], [15, '15 minutes'], [30, '30 minutes'], [60, '1 hour'], [120, '2 hours'], [240, '4 hours'], [720, '12 hours'], [1440, '1 day']], a.cooldown_min)}</label>
+          <label class="chk"><input type="checkbox" id="aon" ${a.enabled ? 'checked' : ''}> On</label></section>
+        ${(a.triggers.length && a.actions.length) ? `<div class="card small"><b>In plain words:</b> ${esc(autoSummary(a))}</div>` : ''}
+        <div class="row" style="gap:8px"><button class="btn grow" id="atest">Save &amp; test</button><button class="btn primary grow" id="asave">Save</button></div>
+        <p class="small muted" style="margin:0">Saved into Home Assistant as “Automation: ${esc(a.name || '…')}”, so it runs on the Pi even if the internet is down. Change it here, not in Home Assistant.</p>`;
+      $('#aname').oninput = e => { a.name = e.target.value; dirty = true; };
+      $('#agrp').onchange = e => { a.grp = e.target.value; dirty = true; };
+      $('#acool').onchange = e => { a.cooldown_min = +e.target.value; dirty = true; };
+      $('#aon').onchange = e => { a.enabled = e.target.checked; dirty = true; };
+      const listOf = k => k === 'trig' ? a.triggers : k === 'cond' ? a.conditions : a.actions;
+      const add = k => openTypePicker(k, item => openItemSheet(k, item, r => { listOf(k).push(r); dirty = true; draw(); }));
+      $('#addtrig').onclick = () => { if (a.triggers.length >= 10) return toast('Up to 10 triggers'); add('trig'); };
+      $('#addcond').onclick = () => { if (a.conditions.length >= 10) return toast('Up to 10 conditions'); add('cond'); };
+      $('#addact').onclick = () => { if (a.actions.length >= 20) return toast('Up to 20 steps'); add('act'); };
+      $$('[data-edit]').forEach(b => b.onclick = () => { const [k, i] = b.dataset.edit.split(':'), L = listOf(k);
+        openItemSheet(k, structuredClone(L[+i]), r => { L[+i] = r; dirty = true; draw(); }, () => { L.splice(+i, 1); dirty = true; draw(); }); });
+      $$('[data-up]').forEach(b => b.onclick = () => { const i = +b.dataset.up; [a.actions[i - 1], a.actions[i]] = [a.actions[i], a.actions[i - 1]]; dirty = true; draw(); });
+      $$('[data-down]').forEach(b => b.onclick = () => { const i = +b.dataset.down; [a.actions[i + 1], a.actions[i]] = [a.actions[i], a.actions[i + 1]]; dirty = true; draw(); });
+      const save = async test => {
+        a.name = a.name.trim();
+        if (!a.name) return toast('Give it a name');
+        if (!a.triggers.length) return toast('Add at least one “When”');
+        if (!a.actions.some(s => !['wait', 'check'].includes(s.type))) return toast('Add at least one step that does something');
+        const empty = a.actions.find(s => ['switch', 'flash'].includes(s.type) && !(s.entities || []).length);
+        if (empty) return toast('A step has no lights picked — tap it to pick some');
+        const row = { name: a.name, grp: a.grp, icon: a.icon || 'bolt', enabled: a.enabled, triggers: a.triggers, conditions: a.conditions, actions: a.actions, cooldown_min: a.cooldown_min };
+        $('#asave').disabled = $('#atest').disabled = true;
+        try {
+          const saved = await run(ex ? sb.from('ha_automations').update(row).eq('id', ex.id).select().single() : sb.from('ha_automations').insert(row).select().single());
+          S.automations = [...(S.automations || []).filter(x => x.id !== saved.id), saved]; dirty = false;
+          toast(`${saved.name} saved — Home Assistant has it within a few seconds`, 3500);
+          if (test) { if (!saved.enabled) toast('Turn it on to test it', 3500); else { toast('Saved — sending it to the house, then testing…', 15000); await sleep(16000); await autoRunNow(saved); } }
+          go(`/automation/${saved.id}`, true);
+        } catch { const sv = $('#asave'), tv = $('#atest'); if (sv) sv.disabled = false; if (tv) tv.disabled = false; }
+      };
+      $('#asave').onclick = () => save(false);
+      $('#atest').onclick = () => save(true);
+      const missing = idea && (!a.triggers.length || a.actions.some(s => ['switch', 'flash'].includes(s.type) && !(s.entities || []).length));
+      if (missing && !draw.warned) { draw.warned = true; toast("Some parts weren't found automatically — tap them to pick", 4000); }
+    };
+    draw();
+  };
+  view().innerHTML = '<p class="muted center">Loading…</p>';
+  Promise.all([S.automations ? null : loadAutomations(), S.devices?.length ? null : loadDevices()]).then(start).catch(start);
+}
+
 // ---------- ORGANIZER (search) ----------
 function viewOrganizer() {
   header('Organizer'); tabs('org');
@@ -2746,6 +3278,7 @@ function viewMore() {
       ${shownDevices().some(isSprinkler) ? '<a class="locrow" href="/sprinklers"><span class="nm">💧 Sprinklers</span><span class="muted">›</span></a>' : ''}
       ${carDevices().length ? `<a class="locrow" href="/tesla"><span class="nm">⚡ Tesla — ${esc(carName())}</span><span class="muted">›</span></a>` : ''}
       ${(S.heat || []).map(h => `<a class="locrow" href="/heat"><span class="nm">🐔 ${esc(h.name)}</span><span class="muted">${h.enabled ? `on below ${tdeg(h.on_below)} · off above ${tdeg(h.off_above)}` : 'by hand only'} ›</span></a>`).join('')}
+      <a class="locrow" href="/automations"><span class="nm">⚙️ Automations</span><span class="muted">${S.autoMaster && !masterOn() ? 'paused · ' : ''}${(S.automations || []).length ? (S.automations || []).length + ' ' : ''}›</span></a>
       <a class="locrow" href="/routines"><span class="nm">Routines (Tesla checklists)</span><span class="count">${(S.routines || []).length}</span></a>
       ${S.me.is_admin ? `<a class="locrow" href="/devices"><span class="nm">Home devices &amp; cameras</span><span class="count">${(S.devices || []).filter(d => d.enabled).length}</span></a>` : ''}
       <a class="locrow" href="#" id="exp"><span class="nm">Download everything (spreadsheet)</span><span class="muted">CSV</span></a>
@@ -2851,7 +3384,7 @@ function viewCats() {
 function viewFamily() {
   header('Family members', { backBtn: true }); tabs('more');
   const admin = S.me.is_admin;
-  view().innerHTML = `<div class="card" style="padding:4px 14px"><div class="list">${S.members.map(m => `<div class="locrow" ${admin ? `data-m="${esc(m.email)}" style="cursor:pointer"` : ''}><div><div class="nm">${esc(m.name || m.email)}${m.email === S.me.email ? ' <span class="muted small">(you)</span>' : ''}</div><div class="small muted">${esc(m.email)}</div></div><div class="row" style="gap:4px">${m.is_admin ? '<span class="pill">Admin</span>' : ''}${m.see_private || m.is_admin ? '<span class="pill">🔒 Sees private</span>' : ''}${m.see_cameras || m.is_admin ? '<span class="pill">📷</span>' : ''}${m.can_control || m.is_admin ? '<span class="pill">🔌</span>' : ''}${m.can_unlock || m.is_admin ? '<span class="pill">🔑</span>' : ''}</div></div>`).join('')}</div></div>
+  view().innerHTML = `<div class="card" style="padding:4px 14px"><div class="list">${S.members.map(m => `<div class="locrow" ${admin ? `data-m="${esc(m.email)}" style="cursor:pointer"` : ''}><div><div class="nm">${esc(m.name || m.email)}${m.email === S.me.email ? ' <span class="muted small">(you)</span>' : ''}</div><div class="small muted">${esc(m.email)}</div></div><div class="row" style="gap:4px">${m.is_admin ? '<span class="pill">Admin</span>' : ''}${m.see_private || m.is_admin ? '<span class="pill">🔒 Sees private</span>' : ''}${m.see_cameras || m.is_admin ? '<span class="pill">📷</span>' : ''}${m.can_control || m.is_admin ? '<span class="pill">🔌</span>' : ''}${m.can_unlock || m.is_admin ? '<span class="pill">🔑</span>' : ''}${m.can_automate || m.is_admin ? '<span class="pill">⚙️</span>' : ''}</div></div>`).join('')}</div></div>
     ${admin ? '<button class="btn primary" id="addM">＋ Add a family member</button>' : ''}
     <p class="small muted">Family members sign in with the email listed here — they get a code by email, no password. Send them the app link: <b>${esc(base())}</b></p>`;
   if (!admin) return;
@@ -2864,11 +3397,13 @@ function viewFamily() {
       <label class="chk"><input type="checkbox" id="mCam" ${m?.see_cameras ? 'checked' : ''}> Can see cameras</label>
       <label class="chk"><input type="checkbox" id="mCtl" ${m?.can_control ? 'checked' : ''}> Can use switches and lights</label>
       <label class="chk"><input type="checkbox" id="mUnl" ${m?.can_unlock ? 'checked' : ''}> Can lock/unlock doors and open the garage</label>
+      ${'can_automate' in (S.me || {}) ? `<label class="chk"><input type="checkbox" id="mAut" ${m?.can_automate ? 'checked' : ''}> Can make automations</label>` : ''}
       <label class="chk"><input type="checkbox" id="mAdm" ${m?.is_admin ? 'checked' : ''} ${self ? 'disabled' : ''}> Admin (can manage family and categories)</label>
       <div class="row"><button class="btn primary grow" id="mSave">Save</button>${m && !self ? '<button class="btn danger" id="mDel">Remove</button>' : ''}</div>`);
     $('#mSave', s).onclick = async () => {
       const row = { name: $('#mName', s).value.trim(), see_private: $('#mPriv', s).checked, see_cameras: $('#mCam', s).checked, can_control: $('#mCtl', s).checked };
       if ('can_unlock' in (S.me || {})) row.can_unlock = $('#mUnl', s).checked;
+      if ('can_automate' in (S.me || {})) row.can_automate = $('#mAut', s).checked;
       if (!self) row.is_admin = $('#mAdm', s).checked;
       if (m) { const r = await run(sb.from('members').update(row).eq('email', m.email).select().single()); Object.assign(m, r); }
       else {
