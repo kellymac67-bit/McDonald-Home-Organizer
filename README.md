@@ -68,7 +68,7 @@ Open the site → **First time here? Create your password** with your email → 
 |---|---|
 | `index.html`, `app.css`, `js/app.js` | The app |
 | `js/config.js` | Supabase address and key |
-| `supabase/001_setup.sql` … `017_automations.sql` | Database setup — run all, in order, in Supabase (`015_watt_check_undo.sql` and `017_automations_undo.sql` remove those features) |
+| `supabase/001_setup.sql` … `018_speak.sql` | Database setup — run all, in order, in Supabase (`015_watt_check_undo.sql` and `017_automations_undo.sql` remove those features) |
 | `repository.yaml`, `ha-bridge/` | Home Assistant add-on that connects the house to the app (see `ha-bridge/DOCS.md`) |
 | `manifest.json`, `sw.js`, `icons/` | Home-screen app support |
 | `netlify.toml` | Hosting settings (every page address opens the app) |
@@ -137,3 +137,9 @@ Setup:
 3. Update the McDonald Home Bridge add-on to 1.1.0.
 
 **To remove it:** in the app turn the master switch off and wait a minute (the bridge removes every "Automation: …" it made), run `supabase/017_automations_undo.sql`, and revert the "Automations" commit. If you run the undo file first, bridge 1.1.0 also removes its automations from Home Assistant once it sees the tables are gone.
+
+### Say it on a speaker (app 2.20.0 / bridge 1.2.0)
+A *Do* step that speaks a message on Google speakers and displays (pick one or more, optional volume; `[value]` and `[time]` work). It interrupts whatever the speaker is playing. Everything stays inside the house (Google Cast), no internet exposure.
+1. Home Assistant → Settings → Devices & services: add **Google Cast** (usually under *Discovered*) and **Google Translate text-to-speech** if they aren't there. Give the speakers an Area.
+2. Run `supabase/018_speak.sql` in Supabase.
+3. Update the bridge to 1.2.0.

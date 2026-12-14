@@ -9,7 +9,7 @@ import WebSocket from 'ws';
 import { createClient } from '@supabase/supabase-js';
 import { buildAutomation, autoId } from './automations.js';
 
-const VERSION = '1.1.1';
+const VERSION = '1.2.0';
 const opts = JSON.parse(fs.readFileSync(process.env.OPTIONS_FILE || '/data/options.json', 'utf8'));
 // The add-on's Home Assistant token: in the environment, or (under s6-overlay) in its container-environment file
 const readFile = f => { try { return fs.readFileSync(f, 'utf8').trim(); } catch { return ''; } };
@@ -267,6 +267,10 @@ async function buildCatalog() {
     ],
     calendars: states.filter(s => s.entity_id.startsWith('calendar.')).map(s => ({ entity_id: s.entity_id, name: nm(s) })),
     cameras: [...camEvents].map(([cam, ev]) => ({ entity_id: cam, motion: ev.some(e => e.dc !== 'doorbell'), doorbell: ev.some(e => e.dc === 'doorbell') })),
+    // Google speakers and displays (Google Cast) and Home Assistant's text-to-speech, for "Say it on a speaker"
+    speakers: states.filter(s => s.entity_id.startsWith('media_player.') && regOf.get(s.entity_id)?.platform === 'cast' && !regOf.get(s.entity_id)?.disabled_by)
+      .map(s => ({ entity_id: s.entity_id, name: nm(s), group: /group/i.test(s.attributes.model_name || '') || (s.attributes.friendly_name || '').match(/group|all speakers/i) != null })),
+    tts: states.filter(s => s.entity_id.startsWith('tts.')).map(s => s.entity_id),
     defaultPhones: notifyTargets(),
   };
   await loadSettings();
@@ -1366,6 +1370,7 @@ function autoCtx() {
     catalog: new Map([...catalog, ...monnitRows].filter(([id]) => settings.get(id)?.enabled !== false)),
     camEvents, presence: autoInfo.presence, calendars: autoInfo.calendars.map(c => c.entity_id),
     phones: autoInfo.phones.map(p => p.service), defaultPhones: notifyTargets(), scenes, appUrl: APP_URL,
+    speakers: (autoInfo.speakers || []).map(s => s.entity_id), tts: (autoInfo.tts || []).find(t => /google_translate/.test(t)) || (autoInfo.tts || [])[0] || null,
     solar: [...byDev.values()].map(r => ({ entity_id: r.entity_id, unit: r.unit })), houseUse: houseUse ? { entity_id: houseUse.entity_id, unit: houseUse.unit } : null,
     generator: (gen.find(r => /_status$/.test(r.entity_id)) || gen.find(r => /status/.test(r.entity_id)))?.entity_id || null,
   };
@@ -1384,7 +1389,7 @@ async function syncAutomations() {
   const on = !!master.enabled && !(master.paused_until && Date.parse(master.paused_until) > Date.now());
   const ctx = autoCtx();
   const hash = JSON.stringify([on, list.map(x => [x.id, x.name, x.enabled, x.triggers, x.conditions, x.actions, x.cooldown_min]),
-    [...ctx.catalog.keys()].sort(), [...camEvents], ctx.presence.map(p => p.entity_id), ctx.calendars, ctx.phones, [...scenes.keys()], notifyTargets()]);
+    [...ctx.catalog.keys()].sort(), [...camEvents], ctx.presence.map(p => p.entity_id), ctx.calendars, ctx.phones, ctx.speakers, ctx.tts, [...scenes.keys()], notifyTargets()]);
   if (hash !== autoHash) {
     let prev = [];
     try { prev = JSON.parse(fs.readFileSync(AUTO_FILE, 'utf8')); } catch {}

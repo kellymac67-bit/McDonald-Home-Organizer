@@ -2,7 +2,7 @@
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2';
 import { SUPABASE_URL, SUPABASE_KEY, PUBLIC_URL } from './config.js';
 
-const VERSION = '2.19.0';
+const VERSION = '2.20.0';
 const recoveryLink = /type=recovery/.test(location.hash);
 const configured = /^https:\/\//.test(SUPABASE_URL) && SUPABASE_KEY && !SUPABASE_KEY.startsWith('PASTE');
 const sb = configured ? createClient(SUPABASE_URL, SUPABASE_KEY, {
@@ -2229,6 +2229,7 @@ const minTxt = m => { m = +m || 0; return m >= 60 && m % 60 === 0 ? plural(m / 6
 const daysTxt = d => { d = d || [0, 1, 2, 3, 4, 5, 6]; return d.length === 7 ? '' : d.length === 5 && !d.includes(0) && !d.includes(6) ? ' (weekdays)' : d.length === 2 && d.includes(0) && d.includes(6) ? ' (weekends)' : ` (${d.map(i => ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'][i]).join(', ')})`; };
 const presName = id => id === 'anyone' ? 'Anyone' : (autoInfo().presence || []).find(p => p.entity_id === id)?.name || nameOfId(id);
 const calName = id => (autoInfo().calendars || []).find(c => c.entity_id === id)?.name || nameOfId(id);
+const spkName = id => (autoInfo().speakers || []).find(x => x.entity_id === id)?.name || nameOfId(id);
 const phoneName = p => (autoInfo().phones || []).find(x => x.service === p)?.name || p.replace(/^mobile_app_/, '').replace(/_/g, ' ');
 const unitOf = d => d?.kind === 'climate' ? '°' : /°/.test(d?.unit || '') ? '°' : d?.unit ? ` ${d.unit}` : '';
 // what "on" / "off" means for each kind of device
@@ -2289,6 +2290,7 @@ function actText(s) {
     case 'close': return `Close ${nameOfId(s.entity)}`;
     case 'ask': return `Ask: “${s.question || `${s.what === 'unlock' ? 'Unlock' : 'Open'} ${nameOfId(s.entity)}?`}”${to(s.to)}`;
     case 'alert': return `Alert: “${s.message || ''}”${s.button === 'close_garage' ? ' [Close garage]' : s.button === 'lock_doors' ? ' [Lock doors]' : ''}${to(s.to)}`;
+    case 'speak': return `Say on ${(s.speakers || []).map(spkName).join(', ') || 'no speaker'}: “${s.message || ''}”`;
     case 'snapshot': return `Take a picture with ${nameOfId(s.camera)}`;
     case 'wait': return `Wait ${minTxt(s.min)}`;
     case 'check': return `Continue only if ${lowFirst(condText(s.cond))}`;
@@ -2515,12 +2517,12 @@ const COND_TYPES = [['Only if', [['sun', "It's dark / it's daylight", ''], ['tim
 const ACT_TYPES = () => [
   ['Lights & switches', [['switch', 'Turn lights or plugs on or off', ''], ['scene', 'Run a scene', ''], ['flash', 'Flash lights', 'Good for the doorbell']]],
   ['House', [['thermostat', 'Set the thermostat', 'Temperature or Eco'], ...(canUnlock() ? [['lock', 'Lock a door', ''], ['close', 'Close the garage', ''], ['ask', 'Ask me to open or unlock', 'A phone alert with a button — never opens by itself']] : [])]],
-  ['Tell me', [['alert', 'Send a phone alert', ''], ['snapshot', 'Take a camera picture', '']]],
+  ['Tell me', [['alert', 'Send a phone alert', ''], ['speak', 'Say it on a speaker', 'Google speakers and displays'], ['snapshot', 'Take a camera picture', '']]],
   ['Timing', [['wait', 'Wait', ''], ['check', 'Continue only if…', 'Check again after waiting']]],
 ];
 const AUTO_DEFAULT = { time: { at: '07:00', days: [0, 1, 2, 3, 4, 5, 6] }, sun: { event: 'sunset', offset: 0, days: [0, 1, 2, 3, 4, 5, 6] }, presence: { who: 'anyone', to: 'home' },
   reading: { op: 'below', value: 32 }, state: {}, camera: { what: 'motion' }, generator: { to: 'running' }, surplus: { op: 'above', watts: 1500, for_min: 10 }, calendar: { event: 'start', offset: 0 },
-  switch: { entities: [], to: 'on' }, scene: { btn: 'on' }, flash: { entities: [], times: 3 }, thermostat: { preset: 'keep' }, alert: { message: '' }, ask: { wait_min: 10 }, wait: { min: 30 }, check: { cond: { type: 'sun', is: 'dark' } } };
+  switch: { entities: [], to: 'on' }, speak: { speakers: [], message: '', volume: 0 }, scene: { btn: 'on' }, flash: { entities: [], times: 3 }, thermostat: { preset: 'keep' }, alert: { message: '' }, ask: { wait_min: 10 }, wait: { min: 30 }, check: { cond: { type: 'sun', is: 'dark' } } };
 
 // small form helpers for the item sheets
 function devSelect(id, list, val, none = 'Pick one…') {
@@ -2635,6 +2637,19 @@ function itemForm(kind, it) {
           <span class="small muted">Type <b>[value]</b> for the reading that started it (like 19°), <b>[time]</b> for the time.</span>
           <label class="f">Button on the alert${optSel('fbtn', btns, it.button || '')}</label>${phoneChips(it.to)}`,
         read: s => { const m = $('#fmsg', s).value.trim(); return !m ? 'Type a message' : { type: T, title: $('#fti', s).value.trim(), message: m, ...($('#fbtn', s).value ? { button: $('#fbtn', s).value } : {}), to: readPhones(s) }; } };
+    }
+    case 'speak': {
+      const SP = autoInfo().speakers || [];
+      return { html: `${SP.length ? '' : '<p class="small muted">No Google speakers found yet. In Home Assistant, add the <b>Google Cast</b> integration (Settings → Devices &amp; services — it\'s usually under Discovered), then update the bridge to 1.2.0.</p>'}
+          ${autoInfo().tts && !autoInfo().tts.length && SP.length ? '<p class="small muted">⚠️ Home Assistant has no text-to-speech yet — add <b>Google Translate text-to-speech</b> under Settings → Devices &amp; services.</p>' : ''}
+          <div class="lab">Speakers</div><div class="chips" style="flex-wrap:wrap">${SP.map(p => `<button type="button" class="chip" data-sp="${esc(p.entity_id)}" aria-pressed="${(it.speakers || []).includes(p.entity_id)}">${esc(p.name)}</button>`).join('')}</div>
+          <label class="f">Say<textarea id="fmsg" rows="3" maxlength="300" placeholder="Water detected under the kitchen sink">${esc(it.message || '')}</textarea></label>
+          <span class="small muted"><b>[value]</b> = the reading that started it, <b>[time]</b> = the time.</span>
+          <label class="f">Volume${optSel('fvol', [[0, 'Leave as it is'], [30, '30%'], [50, '50%'], [70, '70%'], [100, '100% (loud)']], it.volume || 0)}</label>
+          <span class="small muted">It interrupts whatever the speaker is playing.</span>`,
+        after: s => $$('[data-sp]', s).forEach(b => b.onclick = () => b.setAttribute('aria-pressed', String(b.getAttribute('aria-pressed') !== 'true'))),
+        read: s => { const sp = $$('[data-sp]', s).filter(b => b.getAttribute('aria-pressed') === 'true').map(b => b.dataset.sp), m = $('#fmsg', s).value.trim();
+          return !sp.length ? 'Pick at least one speaker' : !m ? 'Type what to say' : { type: T, speakers: sp, message: m, volume: +$('#fvol', s).value || 0 }; } };
     }
     case 'snapshot': return { html: `<label class="f">Camera${devSelect('fdev', allDevs().filter(d => d.kind === 'camera'), it.camera)}</label><span class="small muted">The picture shows on that camera in the app.</span>`,
       read: s => { const c = $('#fdev', s).value; return !c ? 'Pick a camera' : { type: T, camera: c }; } };

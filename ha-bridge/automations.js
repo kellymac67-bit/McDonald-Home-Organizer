@@ -218,6 +218,15 @@ export function buildAutomation(a, ctx) {
             ...(BUTTONS[s.button] ? { actions: [BUTTONS[s.button]] } : {}) } } })));
         break;
       }
+      case 'speak': {
+        const spk = (s.speakers || []).filter(x => (ctx.speakers || []).includes(x)), msg = fill(s.message);
+        if (!spk.length || !msg) break;
+        if (!ctx.tts) { problems.push(`Step ${n} (speak) — no text-to-speech in Home Assistant (add "Google Translate text-to-speech")`); break; }
+        const vol = num(s.volume, 10, 100);
+        if (vol) actions.push({ action: 'media_player.volume_set', target: { entity_id: spk }, data: { volume_level: vol / 100 }, continue_on_error: true });
+        actions.push({ action: 'tts.speak', target: { entity_id: ctx.tts }, data: { media_player_entity_id: spk, message: msg, cache: false }, continue_on_error: true });
+        break;
+      }
       case 'snapshot': if (has(s.camera, ['camera'])) actions.push({ event: 'mcdonald_home_snapshot', event_data: { entity_id: s.camera, by } }); break;
       case 'wait': { const m = num(s.min, 1, 720); if (m) actions.push({ delay: hms(m) }); break; }
       case 'check': { const c = s.cond && condOf(s.cond, `Step ${n}`); if (c) actions.push(c); break; }
