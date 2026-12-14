@@ -9,7 +9,7 @@ import WebSocket from 'ws';
 import { createClient } from '@supabase/supabase-js';
 import { buildAutomation, autoId } from './automations.js';
 
-const VERSION = '1.1.0';
+const VERSION = '1.1.1';
 const opts = JSON.parse(fs.readFileSync(process.env.OPTIONS_FILE || '/data/options.json', 'utf8'));
 // The add-on's Home Assistant token: in the environment, or (under s6-overlay) in its container-environment file
 const readFile = f => { try { return fs.readFileSync(f, 'utf8').trim(); } catch { return ''; } };
@@ -834,6 +834,7 @@ async function modbusRound() {
 }
 
 let monnitCount = -1;
+let monnitRows = new Map();      // entity_id → Monnit sensor row (mirrored into Home Assistant; usable in automations)
 async function monnitRound() {
   if (!useMonnit) return;
   const r = await fetch(process.env.MONNIT_URL || 'https://www.imonnit.com/json/SensorList', {
@@ -861,6 +862,7 @@ async function monnitRound() {
     cloudById.set(id, x);
   }
   if (hasPlatform === null) hasPlatform = !(await sb.from('ha_devices').select('platform').limit(1)).error;
+  monnitRows = new Map(rows.map(x => [x.entity_id, x]));
   ok(await sb.from('ha_devices').upsert(rows, { onConflict: 'entity_id' }), 'Sending Monnit sensors');
   const ex = await sb.from('ha_devices').select('entity_id');
   if (ok(ex, 'Reading Monnit list')) {
@@ -1361,7 +1363,7 @@ function autoCtx() {
   const byDev = new Map(); for (const r of inv) if (!byDev.has(r.device_name)) byDev.set(r.device_name, r);
   const gen = [...catalog.values()].filter(r => r.platform === 'generac' && r.kind === 'sensor');
   return {
-    catalog: new Map([...catalog].filter(([id]) => settings.get(id)?.enabled !== false)),
+    catalog: new Map([...catalog, ...monnitRows].filter(([id]) => settings.get(id)?.enabled !== false)),
     camEvents, presence: autoInfo.presence, calendars: autoInfo.calendars.map(c => c.entity_id),
     phones: autoInfo.phones.map(p => p.service), defaultPhones: notifyTargets(), scenes, appUrl: APP_URL,
     solar: [...byDev.values()].map(r => ({ entity_id: r.entity_id, unit: r.unit })), houseUse: houseUse ? { entity_id: houseUse.entity_id, unit: houseUse.unit } : null,
