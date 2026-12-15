@@ -2,7 +2,7 @@
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2';
 import { SUPABASE_URL, SUPABASE_KEY, PUBLIC_URL } from './config.js';
 
-const VERSION = '2.20.0';
+const VERSION = '2.21.0';
 const recoveryLink = /type=recovery/.test(location.hash);
 const configured = /^https:\/\//.test(SUPABASE_URL) && SUPABASE_KEY && !SUPABASE_KEY.startsWith('PASTE');
 const sb = configured ? createClient(SUPABASE_URL, SUPABASE_KEY, {
@@ -2409,7 +2409,7 @@ const AUTO_IDEAS = [
       actions: [{ type: 'alert', title: 'Garage is still open', message: 'The garage has been open 20 minutes.', button: 'close_garage' }], cooldown_min: 60 }; } },
   { key: 'leak', icon: '💧', title: 'Water leak', sub: 'A leak sensor gets wet → alert right away', make(f) {
     return { name: 'Water leak', grp: 'safety', triggers: allDevs().filter(d => d.kind === 'binary_sensor' && d.device_class === 'moisture').map(d => ({ type: 'state', entity: d.entity_id, to: 'on' })), conditions: [],
-      actions: [{ type: 'alert', title: '💧 Water leak', message: 'A leak sensor found water. Check it now.' }], cooldown_min: 30 }; } },
+      actions: [{ type: 'alert', title: '💧 Water leak', message: 'Water detected in the [where]. Check it now.' }], cooldown_min: 30 }; } },
   { key: 'coop', icon: '🐔', title: 'Cold coop', sub: 'Coop below 20° and the heat is off → heat on, alert', make(f) {
     const t = f.pick(/coop/, ['sensor'])[0], heat = f.pick(/chicken heat|heat lamp/, ['switch', 'light'])[0];
     return { name: 'Cold coop', grp: 'animals', triggers: t ? [{ type: 'reading', entity: t.entity_id, op: 'below', value: 20 }] : [],
@@ -2538,6 +2538,12 @@ const forSel = (val, label = 'For at least') => `<label class="f">${label}${optS
 const numVal = (s, id) => { const v = parseFloat($(`#${id}`, s)?.value); return Number.isFinite(v) ? v : null; };
 const phoneChips = sel => { const ph = autoInfo().phones || []; return ph.length > 1 ? `<div class="lab">Send to</div><div class="chips" style="flex-wrap:wrap">${ph.map(p => `<button type="button" class="chip" data-ph="${esc(p.service)}" aria-pressed="${(sel || []).includes(p.service)}">${esc(p.name)}</button>`).join('')}</div><span class="small muted">None picked = the usual alert phones.</span>` : ''; };
 const readPhones = s => $$('[data-ph]', s).filter(b => b.getAttribute('aria-pressed') === 'true').map(b => b.dataset.ph);
+// the short name a trigger goes by in messages ([where]); suggested from the device's room
+const roomOf = d => !d ? '' : isCar(d) ? carName() : String(placeName(d) || '').split('›').pop().trim();
+const callField = it => `<label class="f">Called in messages <span class="small muted">(fills in [where])</span><input id="fcall" maxlength="40" value="${esc(it.call ?? roomOf(devById(it.entity || it.camera)))}" placeholder="kitchen sink"></label>`;
+const wireCall = s => { const d = $('#fdev', s), c = $('#fcall', s); if (!d || !c) return; let auto = !c.value || c.value === roomOf(devById(d.value));
+  c.oninput = () => { auto = false; }; d.addEventListener('change', () => { if (auto || !c.value) c.value = roomOf(devById(d.value)); }); };
+const readCall = s => { const c = ($('#fcall', s)?.value || '').trim().replace(/[{}%#'"\\]/g, ''); return c ? { call: c } : {}; };
 const numericDevs = () => allDevs().filter(d => (d.kind === 'sensor' && d.device_class !== 'timestamp' && !isNaN(parseFloat(d.state))) || (d.kind === 'climate' && !isCar(d)));
 const stateDevs = () => allDevs().filter(d => ['switch', 'light', 'cover', 'lock', 'binary_sensor'].includes(d.kind));
 const switchDevs = () => allDevs().filter(d => ['switch', 'light'].includes(d.kind) && !isSetting(d) && !isSprinkler(d) && (!isCar(d) || /charg|climate|defrost|seat|steering/i.test(shortName(d))));
@@ -2577,13 +2583,15 @@ function itemForm(kind, it) {
     }
     case 'state': {
       const v = kind === 'cond' ? it.is : it.to;
-      return { html: `<label class="f">Device${devSelect('fdev', stateDevs(), it.entity)}</label>${stateRow(it.entity, v, kind === 'cond' ? 'Is' : 'Becomes')}${kind === 'cond' ? '' : forSel(it.for_min)}`, after: wireState,
-        read: s => { const e = $('#fdev', s).value; if (!e) return 'Pick a device'; const st = $('#fst', s).value; return kind === 'cond' ? { type: T, entity: e, is: st } : { type: T, entity: e, to: st, for_min: +$('#ffor', s).value || 0 }; } };
+      return { html: `<label class="f">Device${devSelect('fdev', stateDevs(), it.entity)}</label>${stateRow(it.entity, v, kind === 'cond' ? 'Is' : 'Becomes')}${kind === 'cond' ? '' : forSel(it.for_min) + callField(it)}`,
+        after: s => { wireState(s); wireCall(s); },
+        read: s => { const e = $('#fdev', s).value; if (!e) return 'Pick a device'; const st = $('#fst', s).value; return kind === 'cond' ? { type: T, entity: e, is: st } : { type: T, entity: e, to: st, for_min: +$('#ffor', s).value || 0, ...readCall(s) }; } };
     }
     case 'reading': return { html: `<label class="f">Reading${devSelect('fdev', numericDevs(), it.entity)}</label>
-        <div class="row" style="gap:8px;flex-wrap:nowrap">${optSel('fop', [['below', 'Below'], ['above', 'Above']], it.op)}<input type="number" id="fval" inputmode="decimal" step="any" value="${esc(it.value ?? '')}" style="max-width:130px"></div>${kind === 'cond' ? '' : forSel(it.for_min)}`,
+        <div class="row" style="gap:8px;flex-wrap:nowrap">${optSel('fop', [['below', 'Below'], ['above', 'Above']], it.op)}<input type="number" id="fval" inputmode="decimal" step="any" value="${esc(it.value ?? '')}" style="max-width:130px"></div>${kind === 'cond' ? '' : forSel(it.for_min) + callField(it)}`,
+      after: s => { if (kind !== 'cond') wireCall(s); },
       read: s => { const e = $('#fdev', s).value, v = numVal(s, 'fval'); if (!e) return 'Pick a reading'; if (v == null) return 'Enter a number';
-        return { type: T, entity: e, op: $('#fop', s).value, value: v, ...(kind === 'cond' ? {} : { for_min: +$('#ffor', s).value || 0 }) }; } };
+        return { type: T, entity: e, op: $('#fop', s).value, value: v, ...(kind === 'cond' ? {} : { for_min: +$('#ffor', s).value || 0, ...readCall(s) }) }; } };
     case 'camera': {
       const cams = (autoInfo().cameras || []).filter(c => c.motion || c.doorbell).map(c => devById(c.entity_id)).filter(Boolean);
       return { html: `${cams.length ? '' : '<p class="small muted">No cameras with motion found yet (the bridge 1.1.0 reports them).</p>'}<label class="f">Camera${devSelect('fdev', cams, it.camera)}</label>
@@ -2634,7 +2642,7 @@ function itemForm(kind, it) {
       const btns = [['', 'No button'], ...(allDevs().some(d => d.kind === 'cover') ? [['close_garage', 'Close garage']] : []), ...(allDevs().some(d => d.kind === 'lock') ? [['lock_doors', 'Lock doors']] : [])];
       return { html: `<label class="f">Title (optional)<input id="fti" value="${esc(it.title || '')}" maxlength="80" placeholder="${esc('the automation\'s name')}"></label>
           <label class="f">Message<textarea id="fmsg" rows="3" maxlength="300">${esc(it.message || '')}</textarea></label>
-          <span class="small muted">Type <b>[value]</b> for the reading that started it (like 19°), <b>[time]</b> for the time.</span>
+          <span class="small muted">Type <b>[where]</b> for which sensor started it (its “Called in messages” name), <b>[value]</b> for the reading (like 19°), <b>[time]</b> for the time.</span>
           <label class="f">Button on the alert${optSel('fbtn', btns, it.button || '')}</label>${phoneChips(it.to)}`,
         read: s => { const m = $('#fmsg', s).value.trim(); return !m ? 'Type a message' : { type: T, title: $('#fti', s).value.trim(), message: m, ...($('#fbtn', s).value ? { button: $('#fbtn', s).value } : {}), to: readPhones(s) }; } };
     }
@@ -2644,7 +2652,7 @@ function itemForm(kind, it) {
           ${autoInfo().tts && !autoInfo().tts.length && SP.length ? '<p class="small muted">⚠️ Home Assistant has no text-to-speech yet — add <b>Google Translate text-to-speech</b> under Settings → Devices &amp; services.</p>' : ''}
           <div class="lab">Speakers</div><div class="chips" style="flex-wrap:wrap">${SP.map(p => `<button type="button" class="chip" data-sp="${esc(p.entity_id)}" aria-pressed="${(it.speakers || []).includes(p.entity_id)}">${esc(p.name)}</button>`).join('')}</div>
           <label class="f">Say<textarea id="fmsg" rows="3" maxlength="300" placeholder="Water detected under the kitchen sink">${esc(it.message || '')}</textarea></label>
-          <span class="small muted"><b>[value]</b> = the reading that started it, <b>[time]</b> = the time.</span>
+          <span class="small muted"><b>[where]</b> = which sensor started it, <b>[value]</b> = the reading, <b>[time]</b> = the time.</span>
           <label class="f">Volume${optSel('fvol', [[0, 'Leave as it is'], [30, '30%'], [50, '50%'], [70, '70%'], [100, '100% (loud)']], it.volume || 0)}</label>
           <span class="small muted">It interrupts whatever the speaker is playing.</span>`,
         after: s => $$('[data-sp]', s).forEach(b => b.onclick = () => b.setAttribute('aria-pressed', String(b.getAttribute('aria-pressed') !== 'true'))),

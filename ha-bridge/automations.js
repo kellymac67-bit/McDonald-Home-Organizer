@@ -31,7 +31,8 @@ export function buildAutomation(a, ctx) {
   const by = `Automation: ${name}`;
   const phones = list => { const ok = (Array.isArray(list) ? list : []).filter(p => ctx.phones.includes(p)); return ok.length ? ok : ctx.defaultPhones; };
   const valTpl = "{{ (trigger.to_state.state | float | round(0) | int) if (trigger is defined and trigger.to_state is defined and trigger.to_state and trigger.to_state.state | is_number) else (trigger.to_state.state if (trigger is defined and trigger.to_state is defined and trigger.to_state) else '') }}";
-  const fill = s => plain(s, 300).replace(/\[value\]/gi, valTpl).replace(/\[time\]/gi, "{{ now().strftime('%-I:%M %p') }}");
+  let whereTpl = "{{ 'test run' }}";   // [where] = the name of the trigger that started it (set below)
+  const fill = s => plain(s, 300).replace(/\[value\]/gi, valTpl).replace(/\[time\]/gi, "{{ now().strftime('%-I:%M %p') }}").replace(/\[where\]/gi, () => whereTpl);
   const event = (result, note = '') => ({ event: 'mcdonald_home_automation', event_data: { id: a.id, result, note } });
 
   // ---------- When
@@ -116,6 +117,10 @@ export function buildAutomation(a, ctx) {
     if (!out.length) problems.push(`"When" #${i + 1} (${t.type}) — device or setting not found`);
     for (const o of out) triggers.push({ ...o, id });
   });
+
+  const quote = s => String(s).replace(/['"\\]/g, '').trim();
+  const where = (a.triggers || []).map((t, i) => [`t${i}`, quote(plain(t.call, 40) || plain(nameOf(t.entity || t.camera || ''), 40))]).filter(([, v]) => v);
+  if (where.length) whereTpl = `{{ {${where.map(([k, v]) => `'${k}': '${v}'`).join(', ')}}.get(trigger.id, 'test run') if trigger is defined and trigger.id is defined else 'test run' }}`;
 
   // ---------- Only if
   const condOf = (c, where) => {

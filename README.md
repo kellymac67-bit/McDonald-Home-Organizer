@@ -139,7 +139,9 @@ Setup:
 **To remove it:** in the app turn the master switch off and wait a minute (the bridge removes every "Automation: …" it made), run `supabase/017_automations_undo.sql`, and revert the "Automations" commit. If you run the undo file first, bridge 1.1.0 also removes its automations from Home Assistant once it sees the tables are gone.
 
 ### Say it on a speaker (app 2.20.0 / bridge 1.2.0)
-A *Do* step that speaks a message on Google speakers and displays (pick one or more, optional volume; `[value]` and `[time]` work). It interrupts whatever the speaker is playing. Everything stays inside the house (Google Cast), no internet exposure.
+A *Do* step that speaks a message on Google speakers and displays (pick one or more, optional volume; `[where]`, `[value]` and `[time]` work). It interrupts whatever the speaker is playing. Everything stays inside the house (Google Cast), no internet exposure.
 1. Home Assistant → Settings → Devices & services: add **Google Cast** (usually under *Discovered*) and **Google Translate text-to-speech** if they aren't there. Give the speakers an Area.
 2. Run `supabase/018_speak.sql` in Supabase.
 3. Update the bridge to 1.2.0.
+
+**[where] in messages (app 2.21.0 / bridge 1.2.1):** each device or reading trigger has a *Called in messages* name (suggested from its room). Put `[where]` in an alert or spoken message and it becomes the name of the trigger that started it, e.g. "Water detected in the [where]" → "Water detected in the kitchen sink". A *Run now* test says "test run" there.
