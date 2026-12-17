@@ -1,6 +1,12 @@
 [build]
   publish = "."
 
+# Emergency page for fire / EMS (QR sign at the entry)
+[[redirects]]
+  from = "/e"
+  to = "/emergency.html"
+  status = 200
+
 # Every page address (/b/XMAS-07, /loc/GAR-A1, /places …) opens the app
 [[redirects]]
   from = "/*"

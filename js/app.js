@@ -2,7 +2,7 @@
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2';
 import { SUPABASE_URL, SUPABASE_KEY, PUBLIC_URL } from './config.js';
 
-const VERSION = '2.23.1';
+const VERSION = '2.24.0';
 const recoveryLink = /type=recovery/.test(location.hash);
 const configured = /^https:\/\//.test(SUPABASE_URL) && SUPABASE_KEY && !SUPABASE_KEY.startsWith('PASTE');
 const sb = configured ? createClient(SUPABASE_URL, SUPABASE_KEY, {
@@ -175,7 +175,7 @@ const routes = [
   [/^\/devices$/, viewDeviceAdmin],
   [/^\/automations$/, viewAutomations], [/^\/automation\/new$/, viewAutoIdeas], [/^\/automation\/([^/]+)\/edit$/, viewAutoEdit], [/^\/automation\/([^/]+)$/, viewAutomation],
   [/^\/routines$/, viewRoutines], [/^\/heat$/, viewHeat], [/^\/energy$/, viewEnergy], [/^\/watt$/, viewWattCheck], [/^\/sprinklers$/, viewSprinklers], [/^\/alerts$/, viewAlerts], [/^\/tesla$/, viewTesla], [/^\/activity$/, viewActivity], [/^\/routine\/([^/]+)\/edit$/, viewRoutineEdit], [/^\/routine\/([^/]+)$/, viewRoutine],
-  [/^\/tour$/, viewTour], [/^\/tour-setup$/, viewTourSetup], [/^\/tour\/([^/]+)$/, viewTourScene],
+  [/^\/tour$/, viewTour], [/^\/emergency$/, viewEmergency], [/^\/tour-setup$/, viewTourSetup], [/^\/tour\/([^/]+)$/, viewTourScene],
   [/^\/more$/, viewMore], [/^\/labels$/, viewLabels], [/^\/categories$/, viewCats], [/^\/family$/, viewFamily],
 ];
 function render() {
@@ -3534,6 +3534,92 @@ function viewTourSetup() {
   };
 }
 
+// ---------- EMERGENCY PAGE (admin setup; the page itself is /e → emergency.html + Edge Function "emergency") ----------
+const EMERG_EVENTS = { opened: 'Opened with the code', fire_open: 'Opened in fire mode', failed: 'Wrong code', locked_out: 'Locked out', fire_on: 'Fire mode turned on by' };
+const fmtWhen = t => new Date(t).toLocaleString([], { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' });
+async function emergQr(text) {
+  const { qrcode } = await import('/vendor/qrcode.mjs');
+  const q = qrcode(0, 'M'); q.addData(text); q.make();
+  return q.createSvgTag({ cellSize: 6, margin: 2, scalable: true });
+}
+async function viewEmergency() {
+  header('Emergency page', { backBtn: true }); tabs('more');
+  if (!S.me.is_admin) { view().innerHTML = '<div class="card">Only an admin can set up the emergency page.</div>'; return; }
+  view().innerHTML = '<p class="muted center pad">Loading…</p>';
+  const { data: E, error } = await sb.from('emergency_info').select('*').eq('id', 1).maybeSingle();
+  if (error || !E) { view().innerHTML = `<div class="card"><h2>Not set up yet</h2><p class="small" style="margin:0">Run <code>supabase/020_emergency.sql</code> in Supabase and deploy the <b>emergency</b> Edge Function (see the README), then come back here.</p></div>`; return; }
+  const { data: views } = await sb.from('emergency_views').select('*').order('at', { ascending: false }).limit(15);
+  const link = `${base()}/e`;
+  const fireOn = E.fire_until && Date.parse(E.fire_until) > Date.now();
+  const hrs = m => m % 60 ? `${m} min` : `${m / 60} hour${m === 60 ? '' : 's'}`;
+  const contacts = [...(E.contacts || []), {}, {}, {}, {}].slice(0, 4);
+  view().innerHTML = `
+    <div class="card"><h2>Emergency page</h2>
+      <p class="small" style="margin:0">Fire and EMS scan the QR sign at the entry and type the code you gave the fire district. They see the house tour (minus <i>Family only</i> photos), the shutoff, exit, hazard, safety and pet pins, and the info below — nothing else in the app. You get a phone alert every time it's opened.</p>
+      <label class="row" style="gap:10px;align-items:center"><input type="checkbox" id="eOn" ${E.enabled ? 'checked' : ''} style="width:auto;min-height:0"> <b>Page is on</b></label>
+      <div class="small muted" style="word-break:break-all">${esc(link)}</div>
+      <div class="row"><a class="btn sm" href="${esc(link)}" target="_blank" rel="noopener">Open it</a><button class="btn sm" data-copy="${esc(link)}">Copy link</button><button class="btn sm" id="ePrint">Print the QR sign</button></div></div>
+    <div class="card"><h2>Code</h2>
+      <p class="small" style="margin:0">${E.code_set_at ? `Set ${esc(fmtWhen(E.code_set_at))}. Nobody can read it back — set a new one if it's lost.` : '<b>No code yet.</b> Pick one (at least 6 letters or numbers) and give it to the fire district.'}</p>
+      <div class="row" style="flex-wrap:nowrap"><input id="eCode" autocomplete="off" placeholder="New code" style="text-transform:uppercase"><button class="btn" id="eSetCode">Set</button></div></div>
+    <div class="card"><h2>Fire mode ${fireOn ? '<span class="pill" style="background:var(--bad-soft);color:var(--bad)">ON</span>' : ''}</h2>
+      <p class="small" style="margin:0">${fireOn ? `The page opens <b>without the code</b> until ${esc(fmtWhen(E.fire_until))}.` : 'When a smoke or CO alarm goes off, the page opens without the code for the time below. (The alarms must be in Home Assistant with an Area.)'}</p>
+      <label class="small">Open for <select id="eMins" style="width:auto;min-height:36px;padding:4px 8px">${[120, 360, 720, 1440].map(m => `<option value="${m}" ${E.fire_minutes === m ? 'selected' : ''}>${hrs(m)}</option>`).join('')}</select></label>
+      <div class="row">${fireOn ? '<button class="btn danger" id="eLock">Lock it now</button>' : '<button class="btn" id="eOpen">Open it now (no code)</button>'}</div></div>
+    <div class="card"><h2>What responders see</h2>
+      <label class="lab" for="ePeople">Who lives here</label><textarea id="ePeople" rows="3" placeholder="e.g. 2 adults (Kelly and …). Grandkids (7, 8, 12) often stay over.">${esc(E.people)}</textarea>
+      <div class="lab">Phone numbers</div>
+      ${contacts.map((c, i) => `<div class="row" style="flex-wrap:nowrap"><input data-cn="${i}" placeholder="Name" value="${esc(c.name || '')}"><input data-cp="${i}" placeholder="Phone" inputmode="tel" value="${esc(c.phone || '')}"></div>`).join('')}
+      <label class="lab" for="eEntry">Getting in</label><textarea id="eEntry" rows="3" placeholder="Gate code, key box, which door to use…">${esc(E.entry)}</textarea>
+      <label class="lab" for="eNotes">Other notes</label><textarea id="eNotes" rows="2" placeholder="Anything else a crew should know">${esc(E.notes)}</textarea>
+      <button class="btn primary" id="eSave">Save</button></div>
+    <div class="card"><h2>Floor plan</h2>
+      ${E.floorplan_path ? '<img id="ePlan" style="width:100%;border-radius:10px;background:var(--surface-2)" alt="Floor plan">' : '<p class="small muted" style="margin:0">None yet. A phone photo of a hand sketch is fine.</p>'}
+      <input type="file" id="ePlanFile" accept="image/*" hidden>
+      <div class="row"><button class="btn" id="ePlanPick">${E.floorplan_path ? 'Replace' : 'Add a floor plan'}</button>${E.floorplan_path ? '<button class="btn danger" id="ePlanDel">Remove</button>' : ''}</div></div>
+    <div class="card" style="padding:10px 14px 4px"><h2>Recent visits</h2><div class="list">
+      ${(views || []).map(v => `<div class="locrow" style="grid-template-columns:1fr auto"><span class="nm">${esc(EMERG_EVENTS[v.event] || v.event)}${v.event === 'fire_on' ? ' ' + esc(v.agent) : ''}</span><span class="muted small">${esc(fmtWhen(v.at))}</span></div>`).join('') || '<p class="small muted">Nobody has opened it yet.</p>'}
+    </div></div>`;
+  wireCopy(view());
+  const save = async (patch, msg) => { await run(sb.from('emergency_info').update(patch).eq('id', 1)); if (msg) toast(msg); };
+  $('#eOn').onchange = async e => { try { await save({ enabled: e.target.checked }, e.target.checked ? 'Emergency page is on' : 'Emergency page is off'); } catch { e.target.checked = !e.target.checked; } };
+  $('#eSetCode').onclick = async () => {
+    const c = $('#eCode').value.trim(); if (!c) return $('#eCode').focus();
+    try { await run(sb.rpc('set_emergency_code', { p_code: c })); toast('Code saved — give it to the fire district'); viewEmergency(); } catch {}
+  };
+  $('#eMins').onchange = e => save({ fire_minutes: +e.target.value }, 'Saved');
+  $('#eOpen') && ($('#eOpen').onclick = async () => { if (!confirm(`Open the page without the code for ${hrs(+$('#eMins').value)}?`)) return;
+    await save({ fire_until: new Date(Date.now() + +$('#eMins').value * 60e3).toISOString() }, 'Open without the code'); viewEmergency(); });
+  $('#eLock') && ($('#eLock').onclick = async () => { await save({ fire_until: null }, 'Locked — the code is needed again'); viewEmergency(); });
+  $('#eSave').onclick = async () => {
+    const contacts = [0, 1, 2, 3].map(i => ({ name: $(`[data-cn="${i}"]`).value.trim(), phone: $(`[data-cp="${i}"]`).value.trim() })).filter(c => c.name || c.phone);
+    await save({ people: $('#ePeople').value.trim(), contacts, entry: $('#eEntry').value.trim(), notes: $('#eNotes').value.trim() }, 'Saved');
+  };
+  if (E.floorplan_path) tourUrl(E.floorplan_path).then(u => { const i = $('#ePlan'); if (i) i.src = u; i && (i.onclick = () => openTourPhoto(E.floorplan_path, 'Floor plan')); }).catch(() => {});
+  $('#ePlanPick').onclick = () => $('#ePlanFile').click();
+  $('#ePlanFile').onchange = async e => {
+    const f = e.target.files[0]; if (!f) return;
+    toast('Uploading…', 8000);
+    const blob = await shrink(f, 2600, 0.85), path = `emergency/floorplan-${Date.now()}.jpg`;
+    const { error } = await sb.storage.from('tour').upload(path, blob, { contentType: 'image/jpeg', upsert: true });
+    if (error) return toast(error.message, 4000);
+    if (E.floorplan_path) sb.storage.from('tour').remove([E.floorplan_path]).catch(() => {});
+    await save({ floorplan_path: path }, 'Floor plan saved'); viewEmergency();
+  };
+  $('#ePlanDel') && ($('#ePlanDel').onclick = async () => {
+    if (!confirm('Remove the floor plan?')) return;
+    await sb.storage.from('tour').remove([E.floorplan_path]); await save({ floorplan_path: null }, 'Removed'); viewEmergency();
+  });
+  $('#ePrint').onclick = async () => {
+    const svg = await emergQr(link), w = window.open('', '_blank');
+    if (!w) return toast('Allow pop-ups to print the sign');
+    w.document.write(`<!doctype html><title>Emergency QR sign</title><style>body{font-family:system-ui,sans-serif;text-align:center;margin:30px}h1{color:#b42318;font-size:44px;margin:0}p{font-size:22px;margin:8px 0}.q{width:70vmin;max-width:440px;margin:18px auto}.q svg{width:100%;height:auto}@page{margin:12mm}</style>
+      <h1>FIRE / EMS</h1><p><b>Scan for house layout, shutoffs and hazards</b></p><div class="q">${svg}</div>
+      <p>Code is on file with the fire district.</p><p style="font-size:15px;color:#555">${esc(link)}</p><script>setTimeout(()=>print(),300)<\/script>`);
+    w.document.close();
+  };
+}
+
 // ---------- MORE / LABELS / CATEGORIES / FAMILY ----------
 function viewMore() {
   header('More'); tabs('more');
@@ -3545,6 +3631,7 @@ function viewMore() {
       <a class="locrow" href="/family"><span class="nm">Family members</span><span class="count">${S.members.length}</span></a>
       <a class="locrow" href="/edit-home"><span class="nm">Edit my Home screen</span><span class="muted">›</span></a>
       <a class="locrow" href="/tour"><span class="nm">🏠 360° house tour</span><span class="muted">walk-through, shutoffs, exits ›</span></a>
+      ${S.me.is_admin ? '<a class="locrow" href="/emergency"><span class="nm">🚒 Emergency page</span><span class="muted">code, fire mode, QR sign ›</span></a>' : ''}
       <a class="locrow" href="/weather?from=more"><span class="nm">🌤️ Weather</span><span class="muted">${(() => { const ot = outdoorTemp(); return ot ? esc(devValue(ot).text) + ' outside' : 'not connected yet'; })()} ›</span></a>
       <a class="locrow" href="/energy"><span class="nm">⚡ Energy &amp; solar</span><span class="muted">${(() => { const e = energyState(); return e?.main ? esc(kw(watts(e.main))) + (e.solar ? ' · ☀️ ' + esc(kw(watts(e.solar))) : '') : 'not connected yet'; })()} ›</span></a>
       ${senseMain() && canControl() ? '<a class="locrow" href="/watt"><span class="nm">🔌 Watt Check</span><span class="muted">measure a device ›</span></a>' : ''}

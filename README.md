@@ -68,7 +68,9 @@ Open the site → **First time here? Create your password** with your email → 
 |---|---|
 | `index.html`, `app.css`, `js/app.js` | The app |
 | `js/config.js` | Supabase address and key |
-| `supabase/001_setup.sql` … `019_house_tour.sql` | Database setup — run all, in order, in Supabase (`015_watt_check_undo.sql`, `017_automations_undo.sql` and `019_house_tour_undo.sql` remove those features) |
+| `supabase/001_setup.sql` … `020_emergency.sql` | Database setup — run all, in order, in Supabase (`015_watt_check_undo.sql`, `017_automations_undo.sql`, `019_house_tour_undo.sql` and `020_emergency_undo.sql` remove those features) |
+| `emergency.html`, `supabase/functions/emergency/` | Emergency page for fire / EMS (opened at /e) and its Edge Function |
+| `vendor/qrcode.mjs` | QR code maker for the emergency sign (qrcode-generator, MIT licence) |
 | `vendor/pannellum.*` | 360° photo viewer used by the house tour (Pannellum 2.5.6, MIT licence) |
 | `repository.yaml`, `ha-bridge/` | Home Assistant add-on that connects the house to the app (see `ha-bridge/DOCS.md`) |
 | `manifest.json`, `sw.js`, `icons/` | Home-screen app support |
@@ -163,3 +165,17 @@ More → **🏠 360° house tour**: a walk-through of the house built from Insta
 **Photos:** `Tour upload` holds `pNN.jpg` (8192 × 4096, for computers) and `pNN-sm.jpg` (4096 × 2048, for phones) for each room still in the tour, with the tripod blended out. They are made from the full-size Insta360 exports in `Full res`. Re-shooting a room means new photos for that number — ask Claude to make them.
 
 **To remove it:** run `supabase/019_house_tour_undo.sql`, delete the `tour` bucket in Supabase Storage, and revert the "House tour" commit.
+
+## Emergency page for fire / EMS (app 2.24.0 / bridge 1.2.2)
+A QR sign at the entry opens **/e** (`emergency.html`). Responders type the code you gave the fire district and see: who lives there, phone numbers, how to get in, the floor plan, lists of shutoffs / exits / hazards / safety gear / pets, and the 360° walk-through **without** photos marked *Family only*. Nothing else in the app is reachable from it. Every open sends a phone alert; three wrong codes in 10 minutes send one too; 8 wrong codes in an hour from one place lock that place out for an hour.
+
+**Fire mode:** when a smoke, CO or gas alarm that the bridge reports (binary sensor with device class smoke / carbon_monoxide / gas, with an Area in Home Assistant) turns on, the page opens **without the code** for 6 hours (2–24, set in the app) and a "Fire mode is on" alert goes out. An admin can also open it by hand or lock it again early.
+
+Setup:
+1. Run `supabase/020_emergency.sql` in Supabase (needs `019_house_tour.sql` first).
+2. Supabase → Edge Functions → Deploy a new function → Via Editor → name **emergency** → paste `supabase/functions/emergency/index.ts` → Deploy → turn **Verify JWT** off. No secrets needed.
+3. Update the McDonald Home Bridge add-on to 1.2.2 (phone alerts).
+4. App: More → 🚒 Emergency page → set the code (6+ letters/numbers), fill in people, phone numbers and *Getting in*, add the floor plan, tick **Page is on**, then **Print the QR sign**.
+5. Give the code to the fire district. Test it once from your phone with mobile data.
+
+**To remove it:** run `supabase/020_emergency_undo.sql`, delete the `emergency` Edge Function, and revert the "Emergency page" commit.

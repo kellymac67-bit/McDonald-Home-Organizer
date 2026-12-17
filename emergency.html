@@ -1,0 +1,184 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="robots" content="noindex,nofollow">
+<meta name="referrer" content="no-referrer">
+<meta name="theme-color" content="#b42318">
+<title>Emergency info</title>
+<style>
+  :root{--bg:#0f1418;--card:#1a2229;--line:#2c3842;--fg:#f1f4f6;--muted:#9fb0bd;--red:#e03131;--f:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,system-ui,sans-serif}
+  *{box-sizing:border-box} html,body{margin:0;background:var(--bg);color:var(--fg);font:17px/1.45 var(--f);-webkit-text-size-adjust:100%}
+  header{background:var(--red);color:#fff;padding:calc(env(safe-area-inset-top) + 12px) 16px 12px;font-weight:800;font-size:19px;display:flex;align-items:center;gap:10px}
+  main{max-width:640px;margin:0 auto;padding:14px 14px calc(env(safe-area-inset-bottom) + 30px);display:flex;flex-direction:column;gap:12px}
+  .card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:14px 16px}
+  .lab{font-size:12px;font-weight:800;letter-spacing:.08em;text-transform:uppercase;color:var(--muted);margin-bottom:6px}
+  .pre{white-space:pre-wrap;margin:0}
+  input{width:100%;font:700 24px var(--f);letter-spacing:.12em;text-transform:uppercase;padding:14px;border-radius:12px;border:2px solid var(--line);background:#0b1014;color:var(--fg);text-align:center}
+  button,.btn{display:flex;align-items:center;justify-content:center;gap:8px;width:100%;min-height:54px;border:0;border-radius:12px;background:#2b3a46;color:#fff;font:700 18px var(--f);cursor:pointer;text-decoration:none}
+  .btn.big{background:#1971c2;min-height:62px;font-size:20px}
+  .err{color:#ff8787;font-weight:600;min-height:1.4em;text-align:center}
+  .fire{background:#5c1010;border-color:var(--red);font-weight:700}
+  .row{display:flex;justify-content:space-between;gap:12px;align-items:center;padding:12px 0;border-top:1px solid var(--line);color:inherit;text-decoration:none}
+  .row:first-of-type{border-top:0}
+  .row .s{color:var(--muted);font-size:14px;text-align:right;flex:none;max-width:45%}
+  a.tel{color:#74c0fc;font-weight:700;font-size:19px;text-decoration:none}
+  details>summary{cursor:pointer;list-style:none} details>summary::-webkit-details-marker{display:none}
+  .dot{display:inline-flex;width:26px;height:26px;border-radius:50%;align-items:center;justify-content:center;font-weight:800;font-size:13px;margin-right:8px;color:#fff;flex:none}
+  .t-shutoff{background:#d9480f}.t-exit{background:#2b8a3e}.t-hazard{background:#c92a2a}.t-safety{background:#1971c2}.t-pets{background:#9c36b5}.t-note{background:#495057}
+  img.plan{width:100%;border-radius:10px;background:#000;cursor:zoom-in}
+  .muted{color:var(--muted)} .small{font-size:14px} .center{text-align:center}
+  /* tour */
+  .tourwrap{position:fixed;inset:0;z-index:20;background:#000;display:flex;flex-direction:column}
+  .tbar{display:flex;align-items:center;gap:10px;padding:calc(env(safe-area-inset-top) + 8px) 10px 8px;background:#0b1118}
+  .tbar.b{justify-content:space-between;padding:8px 10px calc(env(safe-area-inset-bottom) + 10px)}
+  .tbar button{width:auto;min-height:44px;padding:0 16px;font-size:16px;background:rgba(255,255,255,.14)}
+  .tt{flex:1;min-width:0} .tt b{display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis} .tt small{opacity:.7}
+  .tpano{flex:1;position:relative;min-height:0} .pnl-host{position:absolute;inset:0}
+  .tmsg{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;text-align:center;padding:20px;z-index:3;pointer-events:none;color:#ddd}
+  .hs{position:absolute;cursor:pointer}
+  .hs.link{width:50px;height:50px;border-radius:50%;background:rgba(0,118,182,.92);border:3px solid #fff;box-shadow:0 2px 8px rgba(0,0,0,.5)}
+  .hs.link::after{content:"";position:absolute;left:50%;top:50%;width:13px;height:13px;border-top:4px solid #fff;border-right:4px solid #fff;transform:translate(-65%,-30%) rotate(-45deg)}
+  .hs.pin{width:34px;height:34px;border-radius:50%;border:3px solid #fff;box-shadow:0 2px 8px rgba(0,0,0,.5);color:#fff;font:800 15px var(--f);display:flex;align-items:center;justify-content:center}
+  .hs .lbl{position:absolute;left:50%;bottom:calc(100% + 8px);transform:translateX(-50%);background:rgba(20,26,33,.94);color:#fff;padding:6px 10px;border-radius:7px;font:600 14px/1.35 var(--f);pointer-events:none;white-space:nowrap}
+  .hs.pin .lbl{display:none;white-space:normal;width:max-content;max-width:240px}
+  .hs.pin.show .lbl,.hs.pin:hover .lbl{display:block}
+  .hs.photo::after{content:"";position:absolute;right:-5px;top:-5px;width:12px;height:12px;border-radius:50%;background:#ffd43b;border:2px solid #fff}
+  .viewer{position:fixed;inset:0;z-index:40;background:#000;display:flex;flex-direction:column}
+  .viewer .tbar span{flex:1;text-align:center;color:#fff}
+  .viewer img{flex:1;min-height:0;width:100%;object-fit:contain}
+  .sheet{position:fixed;inset:0;z-index:30;background:rgba(0,0,0,.6);display:flex;align-items:flex-end;justify-content:center}
+  .sheet .in{background:var(--card);width:100%;max-width:640px;max-height:80vh;overflow:auto;border-radius:16px 16px 0 0;padding:14px 16px calc(env(safe-area-inset-bottom) + 16px)}
+</style>
+</head>
+<body>
+<header>🚒 <span>Emergency house info</span></header>
+<main id="main"><p class="muted center">Loading…</p></main>
+<script type="module">
+import { SUPABASE_URL, SUPABASE_KEY } from '/js/config.js';
+const FN = `${SUPABASE_URL.replace(/\/$/, '')}/functions/v1/emergency`;
+const KIND = { shutoff: ['Shutoffs', 'S'], exit: ['Exits', 'E'], hazard: ['Hazards', '!'], safety: ['Safety gear', '+'], pets: ['Pets', 'P'], note: ['Notes', 'i'] };
+const $ = (s, r = document) => r.querySelector(s);
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const main = $('#main');
+let D = null, code = '';
+try { code = sessionStorage.getItem('emCode') || ''; } catch {}
+
+async function ask(c) {
+  const r = await fetch(FN, { method: 'POST', headers: { 'Content-Type': 'application/json', apikey: SUPABASE_KEY }, body: JSON.stringify({ code: c }) });
+  const j = await r.json().catch(() => ({ error: 'No answer from the server.' }));
+  return { ok: r.ok, ...j };
+}
+function codeScreen(msg = '') {
+  main.innerHTML = `<div class="card"><div class="lab">For fire and EMS</div>
+      <p style="margin:0 0 12px">Enter the house code your fire district has on file.</p>
+      <form id="f"><input id="c" autocomplete="off" autocapitalize="characters" spellcheck="false" inputmode="text" aria-label="Code" placeholder="CODE">
+      <div class="err" id="e">${esc(msg)}</div><button class="btn big" type="submit">Open</button></form></div>
+    <p class="small muted center">Every visit to this page is reported to the owners.</p>`;
+  $('#c').focus();
+  $('#f').onsubmit = async e => {
+    e.preventDefault(); const c = $('#c').value.trim(); if (!c) return;
+    $('#e').textContent = 'Checking…';
+    const r = await ask(c);
+    if (r.ok) { code = c; try { sessionStorage.setItem('emCode', c); } catch {} D = r; page(); }
+    else $('#e').textContent = r.error || 'Try again.';
+  };
+}
+async function start() {
+  const r = await ask(code);
+  if (r.ok) { D = r; return page(); }
+  if (r.needCode || r.locked) return codeScreen(code && !r.locked ? '' : (r.locked ? r.error : ''));
+  main.innerHTML = `<div class="card center">${esc(r.error || 'Not available.')}</div>`;
+}
+function page() {
+  const I = D.info || {}, T = D.tour || { scenes: [] };
+  const pins = T.scenes.flatMap(s => (s.hotspots || []).filter(h => h.kind === 'pin').map(h => ({ ...h, scene: s })));
+  const contacts = (I.contacts || []).filter(c => c && (c.name || c.phone));
+  const list = k => pins.filter(p => (KIND[p.type] ? p.type : 'note') === k);
+  main.innerHTML = `
+    ${D.fireOn ? `<div class="card fire">🔥 Fire mode — opened automatically by a smoke/CO alarm${D.fireUntil ? ' until ' + new Date(D.fireUntil).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }) : ''}.</div>` : ''}
+    ${T.scenes.length ? '<button class="btn big" id="walk">360° walk-through of the house</button>' : ''}
+    ${I.people ? `<div class="card"><div class="lab">Who lives here</div><p class="pre">${esc(I.people)}</p></div>` : ''}
+    ${contacts.length ? `<div class="card"><div class="lab">Call</div>${contacts.map(c => `<div class="row"><span>${esc(c.name)}</span>${c.phone ? `<a class="tel" href="tel:${esc(String(c.phone).replace(/[^\d+]/g, ''))}">${esc(c.phone)}</a>` : ''}</div>`).join('')}</div>` : ''}
+    ${I.entry ? `<div class="card"><div class="lab">Getting in</div><p class="pre">${esc(I.entry)}</p></div>` : ''}
+    ${I.floorplan ? `<div class="card"><div class="lab">Floor plan</div><img class="plan" id="plan" src="${esc(I.floorplan)}" alt="Floor plan"></div>` : ''}
+    ${['shutoff', 'exit', 'hazard', 'safety', 'pets', 'note'].filter(k => list(k).length).map(k => `
+      <details class="card" ${['shutoff', 'hazard'].includes(k) ? 'open' : ''}><summary class="lab">${esc(KIND[k][0])} (${list(k).length})</summary>
+      ${list(k).map(p => `<a class="row" href="#" data-s="${esc(p.scene.id)}" data-p="${esc(p.id)}"><span style="display:flex;align-items:center"><span class="dot t-${k}">${KIND[k][1]}</span>${esc(p.text)}${p.photo ? ' 📷' : ''}</span><span class="s">${esc(p.scene.name)} ›</span></a>`).join('')}</details>`).join('')}
+    ${I.notes ? `<div class="card"><div class="lab">Notes</div><p class="pre">${esc(I.notes)}</p></div>` : ''}
+    <p class="small muted center">Photo links work for ${D.expiresInHours || 3} hours — reload the page after that.</p>`;
+  $('#walk') && ($('#walk').onclick = () => tour(T.start));
+  $('#plan') && ($('#plan').onclick = () => photo(I.floorplan, 'Floor plan'));
+  main.querySelectorAll('[data-s]').forEach(a => a.onclick = e => {
+    e.preventDefault(); const s = T.scenes.find(x => x.id === a.dataset.s); const h = s?.hotspots.find(x => x.id === a.dataset.p);
+    tour(a.dataset.s, h ? { yaw: h.yaw, pitch: h.pitch, hfov: 80 } : null);
+  });
+}
+function photo(url, caption) {
+  const v = document.createElement('div'); v.className = 'viewer';
+  v.innerHTML = `<div class="tbar"><button data-x>Close</button><span>${esc(caption)}</span></div><img src="${esc(url)}" alt="">`;
+  v.querySelector('[data-x]').onclick = () => v.remove(); document.body.appendChild(v);
+}
+let pnlm;
+function loadViewer() {
+  if (window.pannellum) return Promise.resolve();
+  return (pnlm ||= new Promise((res, rej) => {
+    const l = document.createElement('link'); l.rel = 'stylesheet'; l.href = '/vendor/pannellum.css'; document.head.appendChild(l);
+    const s = document.createElement('script'); s.src = '/vendor/pannellum.js'; s.onload = res; s.onerror = () => { pnlm = null; rej(); }; document.head.appendChild(s);
+  }));
+}
+const small = () => { try { const gl = document.createElement('canvas').getContext('webgl'); return !(gl && gl.getParameter(gl.MAX_TEXTURE_SIZE) >= 8192) || /Mobi|Android|iPhone|iPad/i.test(navigator.userAgent) || Math.min(screen.width, screen.height) < 700; } catch { return true; } };
+async function tour(id, first) {
+  const T = D.tour, sc = T.scenes, U = T.urls, sm = small();
+  const w = document.createElement('div'); w.className = 'tourwrap';
+  w.innerHTML = `<div class="tbar"><button data-x>‹ Back</button><div class="tt"><b></b><small></small></div><button data-r>Rooms</button></div>
+    <div class="tpano"><div class="tmsg">Loading…</div></div><div class="tbar b"><button data-p>‹ Prev</button><button data-n>Next ›</button></div>`;
+  document.body.appendChild(w);
+  let v = null, cur = null;
+  const msg = m => { const e = w.querySelector('.tmsg'); e.textContent = m || ''; e.hidden = !m; };
+  w.querySelector('[data-x]').onclick = () => { try { v?.destroy(); } catch {} w.remove(); };
+  try { await loadViewer(); } catch { return msg('The 360° viewer didn\'t load. Check the signal.'); }
+  const hs = h => ({ id: h.id, pitch: h.pitch, yaw: h.yaw, cssClass: 'hs',
+    createTooltipFunc: div => {
+      const l = document.createElement('span'); l.className = 'lbl';
+      if (h.kind === 'link') { div.classList.add('link'); l.textContent = sc.find(s => s.id === h.target)?.name || ''; }
+      else { const k = KIND[h.type] ? h.type : 'note'; div.classList.add('pin', 't-' + k); div.textContent = KIND[k][1]; l.textContent = h.text + (h.photo ? ' — tap for photo' : ''); if (h.photo) div.classList.add('photo'); }
+      div.appendChild(l);
+    },
+    clickHandlerFunc: ev => {
+      ev?.stopPropagation?.();
+      if (h.kind === 'link') return show(h.target, { yaw: v.getYaw(), pitch: 0, hfov: 100 });
+      if (h.photo && U[h.photo]) return photo(U[h.photo], h.text);
+      ev?.target?.closest?.('.pin')?.classList.toggle('show');
+    } });
+  function show(sid, view) {
+    const s = sc.find(x => x.id === sid) || sc[0]; cur = s.id;
+    w.querySelector('.tt b').textContent = s.name; w.querySelector('.tt small').textContent = s.group;
+    const url = U[`scenes/p${s.id}${sm ? '-sm' : ''}.jpg`] || U[`scenes/p${s.id}-sm.jpg`];
+    if (!url) return msg('No photo for this room.');
+    msg('Loading…');
+    const keep = view || (v ? { yaw: v.getYaw(), pitch: v.getPitch(), hfov: v.getHfov() } : { yaw: 0, pitch: 0, hfov: 100 });
+    try { v?.destroy(); } catch {}
+    const host = w.querySelector('.tpano'); host.querySelectorAll('.pnl-host').forEach(n => n.remove());
+    const el = document.createElement('div'); el.className = 'pnl-host'; host.appendChild(el);
+    v = window.pannellum.viewer(el, { type: 'equirectangular', panorama: url, autoLoad: true, showFullscreenCtrl: false,
+      yaw: keep.yaw, pitch: keep.pitch, hfov: keep.hfov, minHfov: 35, maxHfov: 120, hotSpots: (s.hotspots || []).map(hs) });
+    v.on('load', () => msg('')); v.on('error', () => msg('This photo didn\'t load. Reload the page if it has been open over 3 hours.'));
+  }
+  const step = d => { const i = sc.findIndex(x => x.id === cur); show(sc[(i + d + sc.length) % sc.length].id, { yaw: 0, pitch: 0, hfov: 100 }); };
+  w.querySelector('[data-p]').onclick = () => step(-1);
+  w.querySelector('[data-n]').onclick = () => step(1);
+  w.querySelector('[data-r]').onclick = () => {
+    const sh = document.createElement('div'); sh.className = 'sheet';
+    const groups = [...new Set(sc.map(s => s.group))];
+    sh.innerHTML = `<div class="in">${groups.map(g => `<div class="lab" style="margin-top:8px">${esc(g)}</div>${sc.filter(s => s.group === g).map(s => `<a class="row" href="#" data-g="${esc(s.id)}"><span>${esc(s.name)}</span><span class="s">›</span></a>`).join('')}`).join('')}</div>`;
+    sh.onclick = e => { const a = e.target.closest('[data-g]'); if (a) { e.preventDefault(); show(a.dataset.g, { yaw: 0, pitch: 0, hfov: 100 }); } if (a || e.target === sh) sh.remove(); };
+    document.body.appendChild(sh);
+  };
+  show(id, first);
+}
+start().catch(() => { main.innerHTML = '<div class="card center">No connection to the server. Check the signal and reload.</div>'; });
+</script>
+</body>
+</html>

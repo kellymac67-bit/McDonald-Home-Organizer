@@ -9,7 +9,7 @@ import WebSocket from 'ws';
 import { createClient } from '@supabase/supabase-js';
 import { buildAutomation, autoId } from './automations.js';
 
-const VERSION = '1.2.1';
+const VERSION = '1.2.2';
 const opts = JSON.parse(fs.readFileSync(process.env.OPTIONS_FILE || '/data/options.json', 'utf8'));
 // The add-on's Home Assistant token: in the environment, or (under s6-overlay) in its container-environment file
 const readFile = f => { try { return fs.readFileSync(f, 'utf8').trim(); } catch { return ''; } };
@@ -1461,6 +1461,30 @@ function noteAutomationRun(d) {
   if (result === 'ran') logActivity({ entity_id: null, name: autoList.find(x => x.id === d.id)?.name || 'Automation', kind: 'automation', event: 'Ran', by_who: 'Automation' });
 }
 
+// ---------------------------------------------------------------- Emergency page alerts
+// The "emergency" Edge Function logs every open of the fire/EMS page (and repeated wrong codes, and fire mode
+// turning on) in emergency_views. Rows marked notify become a phone alert here. Quiet if 020 isn't installed.
+let emergencyOff = false;
+async function emergencyAlerts() {
+  if (emergencyOff || !haReady) return;
+  const { data, error } = await sb.from('emergency_views').select('id, at, event, ip, agent').eq('notify', true).eq('notified', false).order('id').limit(10);
+  if (error) { if (/emergency_views|does not exist|schema cache/i.test(error.message)) emergencyOff = true; else log('Emergency alerts:', error.message); return; }
+  for (const v of data || []) {
+    const when = new Date(v.at).toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit', timeZone: 'America/Los_Angeles' });
+    const [title, message] = v.event === 'fire_on' ? ['🔥 Fire mode is on', `${v.agent || 'A smoke/CO alarm'} went off at ${when}. The emergency page now opens without the code.`]
+      : v.event === 'fire_open' ? ['🚒 Emergency page opened', `Someone opened the house emergency page at ${when} (fire mode, no code).`]
+      : v.event === 'failed' ? ['⚠️ Wrong emergency codes', `Three wrong codes were tried on the house emergency page at ${when}.`]
+      : ['🚒 Emergency page opened', `Someone opened the house emergency page with the code at ${when}.`];
+    for (const t of notifyTargets()) {
+      await haCall({ type: 'call_service', domain: 'notify', service: t, service_data: { title, message,
+        data: { tag: `mh_emergency_${v.id}`, priority: 'high', ttl: 0, channel: 'Home alerts', clickAction: `${APP_URL}/emergency`, url: `${APP_URL}/emergency` } } })
+        .catch(e => log(`Emergency alert to ${t}:`, e.message));
+    }
+    ok(await sb.from('emergency_views').update({ notified: true }).eq('id', v.id), 'Marking emergency alert sent');
+    log(`Emergency page alert sent: ${v.event}`);
+  }
+}
+
 const every = (ms, fn) => setInterval(() => fn().catch(e => log(e.message)), ms);
 
 // ---------------------------------------------------------------- Start
@@ -1486,6 +1510,7 @@ every(30e3, loadRoutines);
 setTimeout(() => loadRoutines().catch(e => log('Routines:', e.message)), 8000);
 every(30e3, syncHeat);
 every(15e3, syncAutomations);
+every(10e3, emergencyAlerts);
 setTimeout(() => syncAutomations().catch(e => log('Automations:', e.message)), 12000);
 setTimeout(() => syncHeat().catch(e => log('Heat control:', e.message)), 10000);
 if (useMonnit) { monnitRound().catch(e => log('Monnit:', e.message)); every(5 * 60e3, monnitRound); }
