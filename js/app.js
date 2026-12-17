@@ -2,7 +2,7 @@
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2';
 import { SUPABASE_URL, SUPABASE_KEY, PUBLIC_URL } from './config.js';
 
-const VERSION = '2.21.0';
+const VERSION = '2.22.0';
 const recoveryLink = /type=recovery/.test(location.hash);
 const configured = /^https:\/\//.test(SUPABASE_URL) && SUPABASE_KEY && !SUPABASE_KEY.startsWith('PASTE');
 const sb = configured ? createClient(SUPABASE_URL, SUPABASE_KEY, {
@@ -1990,12 +1990,27 @@ function viewHomeDash() {
 // ---- Lights ----
 function viewLights() {
   header('Lights'); tabs('lights');
-  view().innerHTML = '<div id="lv" style="display:flex;flex-direction:column;gap:16px"></div>';
+  let q = '';
+  view().innerHTML = `<input type="search" id="lq" placeholder="Search lights, plugs and scenes…" aria-label="Search lights" autocomplete="off" enterkeyhint="search">
+    <div id="lv" style="display:flex;flex-direction:column;gap:16px"></div>`;
+  $('#lq').oninput = e => { q = e.target.value; draw(); };
   const draw = () => {
     const el = $('#lv'); if (!el) return;
     const all = switchables(), onIds = all.filter(d => d.state === 'on').map(d => d.entity_id);
     header('Lights', { right: `<span class="hdr-note">${onIds.length} on</span>` });
     const sc = sortedScenes();
+    // searching: just the matches (lights by name or room, and scenes), each with its own switch
+    const t = norm(q.trim());
+    if (t) {
+      const words = t.split(/\s+/), hit = str => { const n = norm(str); return words.every(w => n.includes(w)); };
+      const devs = all.filter(d => hit(`${devName(d)} ${placeName(d)} ${d.ha_area || ''}`)).sort((x, y) => devName(x).localeCompare(devName(y)));
+      const scs = sc.filter(x => hit(x.name));
+      el.innerHTML = `${scs.length ? `<section class="hsec"><div class="lab">Scenes</div><div class="card" style="padding:4px 14px">${scs.map(sceneRow).join('')}</div></section>` : ''}
+        ${devs.length ? `<section class="hsec"><div class="lab">Lights &amp; switches <span class="count">${devs.length}</span></div><div class="card" style="padding:2px 14px"><div class="list">${devs.map(d => devRow(d, true)).join('')}</div></div></section>` : ''}
+        ${!devs.length && !scs.length ? `<div class="card small muted">Nothing matches “${esc(q.trim())}”.</div>` : ''}`;
+      wireDevices(el, draw); wireScenes(el, draw);
+      return;
+    }
     el.innerHTML = `<section class="hsec"><div class="row" style="justify-content:space-between"><div class="lab">Scenes</div>${canControl() ? '<a class="small" href="/scene/new">＋ New scene</a>' : ''}</div>
         ${sc.length ? `<div class="card" style="padding:4px 14px">${sc.map(sceneRow).join('')}</div>` : '<div class="card small muted">No scenes yet.</div>'}
         </section>
