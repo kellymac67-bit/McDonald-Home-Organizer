@@ -2,7 +2,7 @@
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2';
 import { SUPABASE_URL, SUPABASE_KEY, PUBLIC_URL } from './config.js';
 
-const VERSION = '2.22.0';
+const VERSION = '2.23.0';
 const recoveryLink = /type=recovery/.test(location.hash);
 const configured = /^https:\/\//.test(SUPABASE_URL) && SUPABASE_KEY && !SUPABASE_KEY.startsWith('PASTE');
 const sb = configured ? createClient(SUPABASE_URL, SUPABASE_KEY, {
@@ -175,6 +175,7 @@ const routes = [
   [/^\/devices$/, viewDeviceAdmin],
   [/^\/automations$/, viewAutomations], [/^\/automation\/new$/, viewAutoIdeas], [/^\/automation\/([^/]+)\/edit$/, viewAutoEdit], [/^\/automation\/([^/]+)$/, viewAutomation],
   [/^\/routines$/, viewRoutines], [/^\/heat$/, viewHeat], [/^\/energy$/, viewEnergy], [/^\/watt$/, viewWattCheck], [/^\/sprinklers$/, viewSprinklers], [/^\/alerts$/, viewAlerts], [/^\/tesla$/, viewTesla], [/^\/activity$/, viewActivity], [/^\/routine\/([^/]+)\/edit$/, viewRoutineEdit], [/^\/routine\/([^/]+)$/, viewRoutine],
+  [/^\/tour$/, viewTour], [/^\/tour-setup$/, viewTourSetup], [/^\/tour\/([^/]+)$/, viewTourScene],
   [/^\/more$/, viewMore], [/^\/labels$/, viewLabels], [/^\/categories$/, viewCats], [/^\/family$/, viewFamily],
 ];
 function render() {
@@ -3298,6 +3299,232 @@ function viewScan(params) {
   })();
 }
 
+// ---------- 360° HOUSE TOUR ----------
+// The tour (rooms, doorway arrows, note pins) is made on the PC with Home Tour.html and loaded here under /tour-setup.
+// Photos live in the private 'tour' bucket: scenes/pNN.jpg (8192 wide) and scenes/pNN-sm.jpg (4096, for phones).
+const TOUR_GROUPS = ['Basement', 'Mudroom & garage', 'Main floor', 'Upstairs', 'Outside'];
+const PIN_KIND = { shutoff: ['Shutoff', 'S'], exit: ['Exit', 'E'], hazard: ['Hazard', '!'], safety: ['Safety gear', '+'], pets: ['Pets', 'P'], note: ['Note', 'i'] };
+let tourCache = null;
+async function loadTour(force = false) {
+  if (tourCache && !force && Date.now() - tourCache.at < 120e3) return tourCache;
+  const { data, error } = await sb.from('house_tour').select('data, updated_at').eq('id', 1).maybeSingle();
+  if (error) {
+    if (/house_tour|does not exist|schema cache/i.test(error.message)) return (tourCache = { data: null, missingTable: true, at: Date.now() });
+    throw error;
+  }
+  return (tourCache = { data: data?.data || null, updated: data?.updated_at, at: Date.now() });
+}
+const tourScenes = t => Object.values(t?.scenes || {}).filter(s => !s.removed).sort((a, b) => a.n - b.n);
+const tourPhotoPath = (s, small) => `scenes/p${s.id}${small ? '-sm' : ''}.jpg`;
+let pnlmLoad = null;
+function loadPannellum() {
+  if (window.pannellum) return Promise.resolve();
+  return (pnlmLoad ||= new Promise((res, rej) => {
+    const l = document.createElement('link'); l.rel = 'stylesheet'; l.href = '/vendor/pannellum.css'; document.head.appendChild(l);
+    const s = document.createElement('script'); s.src = '/vendor/pannellum.js';
+    s.onload = res; s.onerror = () => { pnlmLoad = null; rej(new Error('The 360° viewer didn\'t load. Check your connection.')); };
+    document.head.appendChild(s);
+  }));
+}
+let bigTex = null;
+function useBigPhotos() {   // phones and small GPUs get the 4096-wide photo
+  if (bigTex !== null) return bigTex;
+  try {
+    const gl = document.createElement('canvas').getContext('webgl');
+    const max = gl ? gl.getParameter(gl.MAX_TEXTURE_SIZE) : 0;
+    bigTex = max >= 8192 && Math.min(screen.width, screen.height) >= 700 && !/Mobi|Android|iPhone|iPad/i.test(navigator.userAgent);
+  } catch { bigTex = false; }
+  return bigTex;
+}
+async function tourUrl(path) {
+  const k = `tour|${path}`, c = S.urls.get(k);
+  if (c && c.exp > Date.now()) return c.url;
+  const { data, error } = await sb.storage.from('tour').createSignedUrl(path, 6 * 3600);
+  if (error) throw error;
+  S.urls.set(k, { url: data.signedUrl, exp: Date.now() + 5.5 * 3600e3 });
+  return data.signedUrl;
+}
+async function openTourPhoto(path, caption) {
+  const v = document.createElement('div'); v.className = 'viewer'; v.id = 'viewer';
+  v.innerHTML = `<div class="bar"><button class="btn sm" data-x>Close</button><span style="color:#fff;align-self:center;text-align:center;flex:1;padding:0 8px">${esc(caption || '')}</span><span></span></div><img alt="">`;
+  $('[data-x]', v).onclick = () => v.remove();
+  document.body.appendChild(v);
+  try { $('img', v).src = await tourUrl(path); } catch { toast('Couldn\'t load that photo'); v.remove(); }
+}
+
+async function viewTour() {
+  header('360° house tour', { backBtn: true }); tabs('more');
+  view().innerHTML = '<p class="muted center pad">Loading…</p>';
+  let t;
+  try { t = await loadTour(true); } catch (e) { view().innerHTML = `<div class="card">Couldn't load the tour: ${esc(e.message)}</div>`; return; }
+  const scenes = tourScenes(t.data);
+  if (!scenes.length) {
+    view().innerHTML = `<div class="card"><h2>No tour yet</h2>
+      <p class="small" style="margin:0">${t.missingTable ? 'Run <code>supabase/019_house_tour.sql</code> in Supabase first, then load the tour.' : 'Load the tour you made on the PC (Home Tour.html) to see it here.'}</p>
+      ${S.me.is_admin && !t.missingTable ? '<a class="btn primary" href="/tour-setup">Load the tour</a>' : ''}</div>`;
+    return;
+  }
+  const pins = scenes.flatMap(s => (s.hotspots || []).filter(h => h.kind === 'pin').map(h => ({ ...h, scene: s })));
+  const groups = [...new Set([...TOUR_GROUPS, ...scenes.map(s => s.group)])].filter(g => scenes.some(s => s.group === g));
+  const pinList = kind => pins.filter(p => p.type === kind);
+  const pinRows = kind => pinList(kind).map(p => `<a class="locrow" href="/tour/${esc(p.scene.id)}?pin=${esc(p.id)}"><span class="nm">${esc(p.text)}${p.photo ? ' 📷' : ''}</span><span class="muted small">${esc(p.scene.name)} ›</span></a>`).join('');
+  view().innerHTML = `
+    <a class="btn primary" href="/tour/${esc(scenes[0].id)}" style="width:100%">Start the walk-through</a>
+    ${['shutoff', 'exit', 'hazard', 'safety', 'pets'].filter(k => pinList(k).length).map(k => `
+      <details class="card" ${k === 'shutoff' ? 'open' : ''}><summary class="lab" style="cursor:pointer">${esc(PIN_KIND[k][0])}${k === 'safety' ? '' : 's'} <span class="count">${pinList(k).length}</span></summary>
+        <div class="list">${pinRows(k)}</div></details>`).join('')}
+    ${groups.map(g => `<div class="card" style="padding:10px 14px 4px"><h2>${esc(g)} <span class="count">${scenes.filter(s => s.group === g).length}</span></h2><div class="list">
+      ${scenes.filter(s => s.group === g).map(s => `<a class="locrow" href="/tour/${esc(s.id)}"><span class="nm">${esc(s.name)}${s.familyOnly ? ' <span class="pill">Family only</span>' : ''}</span><span class="muted">›</span></a>`).join('')}
+    </div></div>`).join('')}
+    <p class="small muted center">${scenes.length} rooms · ${pins.length} pins${t.updated ? ' · updated ' + esc(fmtDate(t.updated)) : ''}</p>
+    ${S.me.is_admin ? '<a class="btn" href="/tour-setup">Load an updated tour from the PC</a>' : ''}`;
+}
+
+async function viewTourScene(id, params) {
+  header('360° house tour', { backBtn: true }); tabs('more');
+  const w = document.createElement('div'); w.className = 'tourwrap';
+  w.innerHTML = `<div class="tbar"><button class="tbtn" data-x aria-label="Close">‹</button><div class="tt"><b></b><small></small></div><button class="tbtn" data-rooms>Rooms</button></div>
+    <div class="tpano"><div class="tmsg">Loading…</div></div>
+    <div class="tbar b"><button class="tbtn" data-p>‹ Prev</button><button class="tbtn" data-n>Next ›</button></div>`;
+  document.body.appendChild(w);
+  let viewer = null, cur = null, t;
+  S.cleanup = () => { try { viewer?.destroy(); } catch {} w.remove(); };
+  $('[data-x]', w).onclick = () => back('/tour');
+  const msg = m => { const el = $('.tmsg', w); el.textContent = m || ''; el.hidden = !m; };
+  try { t = (await loadTour()).data; await loadPannellum(); } catch (e) { msg(e.message); return; }
+  const list = tourScenes(t);
+  if (!list.length) return msg('No tour loaded yet.');
+  const pinLabel = h => `${(PIN_KIND[h.type] || PIN_KIND.note)[0]}: ${h.text}`;
+  const hs = h => ({
+    id: h.id, pitch: h.pitch, yaw: h.yaw, cssClass: 'tour-hs',
+    createTooltipFunc: div => {
+      const lab = document.createElement('span'); lab.className = 'hs-label';
+      if (h.kind === 'link') { div.classList.add('hs-link'); lab.textContent = t.scenes[h.target]?.name || ''; }
+      else {
+        div.classList.add('hs-pin', 't-' + (PIN_KIND[h.type] ? h.type : 'note')); div.textContent = (PIN_KIND[h.type] || PIN_KIND.note)[1];
+        lab.textContent = pinLabel(h);
+        if (h.photo) {
+          div.classList.add('has-photo');
+          const img = document.createElement('img'); img.className = 'hs-thumb'; lab.append(document.createElement('br'), img);
+          const tip = document.createElement('small'); tip.textContent = 'Tap to see the photo'; lab.appendChild(tip);
+          div.addEventListener('mouseenter', () => { if (!img.src) tourUrl(h.photo).then(u => (img.src = u)).catch(() => {}); }, { once: true });
+        }
+      }
+      div.appendChild(lab);
+    },
+    clickHandlerFunc: ev => {
+      ev?.stopPropagation?.();
+      if (h.kind === 'link') return show(h.target, { yaw: viewer.getYaw(), pitch: 0, hfov: 100 });
+      if (h.photo) return openTourPhoto(h.photo, pinLabel(h));
+      const el = ev?.target?.closest?.('.hs-pin'); $$('.hs-pin.show', w).forEach(x => x !== el && x.classList.remove('show')); el?.classList.toggle('show');
+    },
+  });
+  async function show(sid, view) {
+    const s = t.scenes[sid] && !t.scenes[sid].removed ? t.scenes[sid] : list[0];
+    cur = s.id; history.replaceState(history.state, '', `/tour/${s.id}`);
+    $('.tt b', w).textContent = s.name;
+    $('.tt small', w).textContent = `${s.group}${s.familyOnly ? ' · Family only' : ''}`;
+    msg('Loading…');
+    let url;
+    try { url = await tourUrl(tourPhotoPath(s, !useBigPhotos())); } catch { return msg('This photo isn\'t uploaded yet.'); }
+    if (cur !== s.id) return;
+    const keep = view || (viewer ? { yaw: viewer.getYaw(), pitch: viewer.getPitch(), hfov: viewer.getHfov() } : { yaw: 0, pitch: 0, hfov: 100 });
+    try { viewer?.destroy(); } catch {}
+    const host = $('.tpano', w); $$('.pnl-host', host).forEach(n => n.remove());
+    const el = document.createElement('div'); el.className = 'pnl-host'; host.appendChild(el);
+    viewer = window.pannellum.viewer(el, { type: 'equirectangular', panorama: url, autoLoad: true, showControls: true, showFullscreenCtrl: false,
+      yaw: keep.yaw, pitch: keep.pitch, hfov: keep.hfov, minHfov: 35, maxHfov: 120, hotSpots: (s.hotspots || []).filter(h => h.kind === 'pin' || (t.scenes[h.target] && !t.scenes[h.target].removed)).map(hs) });
+    viewer.on('load', () => msg(''));
+    viewer.on('error', e => msg('Couldn\'t show this photo: ' + e));
+    const i = list.findIndex(x => x.id === s.id);
+    [list[i + 1], list[i - 1]].forEach(x => x && tourUrl(tourPhotoPath(x, !useBigPhotos())).catch(() => {}));
+  }
+  const step = d => { const i = list.findIndex(x => x.id === cur); show(list[(i + d + list.length) % list.length].id, { yaw: 0, pitch: 0, hfov: 100 }); };
+  $('[data-p]', w).onclick = () => step(-1);
+  $('[data-n]', w).onclick = () => step(1);
+  $('[data-rooms]', w).onclick = () => {
+    const groups = [...new Set([...TOUR_GROUPS, ...list.map(s => s.group)])].filter(g => list.some(s => s.group === g));
+    const sh = sheet(`<h2>Rooms</h2>${groups.map(g => `<div class="lab" style="margin-top:6px">${esc(g)}</div><div class="list">${list.filter(s => s.group === g).map(s =>
+      `<button class="locrow" data-go="${esc(s.id)}" style="all:unset;display:flex;justify-content:space-between;padding:10px 2px;cursor:pointer;${s.id === cur ? 'font-weight:700;color:var(--brand)' : ''}"><span>${esc(s.name)}</span><span class="muted">›</span></button>`).join('')}</div>`).join('')}`);
+    $('#sheet').style.zIndex = 30;
+    $$('[data-go]', sh).forEach(b => b.onclick = () => { closeSheet(); show(b.dataset.go, { yaw: 0, pitch: 0, hfov: 100 }); });
+  };
+  // Opened from a pin in the list: face that pin.
+  const pin = params?.get('pin') && (t.scenes[id]?.hotspots || []).find(h => h.id === params.get('pin'));
+  show(id, pin ? { yaw: pin.yaw, pitch: pin.pitch, hfov: 80 } : null);
+}
+
+function viewTourSetup() {
+  header('Load the house tour', { backBtn: true }); tabs('more');
+  if (!S.me.is_admin) { view().innerHTML = '<div class="card">Only an admin can load the tour.</div>'; return; }
+  let tour = null, files = new Map();
+  view().innerHTML = `<div class="card"><h2>1. Tour file</h2>
+      <p class="small" style="margin:0">Pick <b>home-tour-data.json</b> from the Home Tour folder on the PC (made with <i>Save tour file…</i>).</p>
+      <input type="file" id="tFile" accept=".json,application/json"><div class="small" id="tInfo"></div></div>
+    <div class="card"><h2>2. Photos</h2>
+      <p class="small" style="margin:0">Open the <b>Tour upload</b> folder and select every photo in it (Ctrl+A). Skip this step if the photos are already uploaded and only the arrows or pins changed.</p>
+      <input type="file" id="tPics" accept="image/jpeg" multiple><div class="small" id="pInfo"></div></div>
+    <button class="btn primary" id="tGo" disabled>Upload and save the tour</button>
+    <div class="card" id="tProg" hidden><div class="small" id="tProgText"></div><progress id="tBar" max="1" value="0" style="width:100%"></progress></div>`;
+  const ready = () => { $('#tGo').disabled = !tour; };
+  $('#tFile').onchange = async e => {
+    tour = null; const f = e.target.files[0]; if (!f) return ready();
+    try {
+      const d = JSON.parse(await f.text()); if (!d.scenes || typeof d.scenes !== 'object') throw 0;
+      tour = d; const sc = tourScenes(d);
+      const arrows = sc.reduce((n, s) => n + (s.hotspots || []).filter(h => h.kind === 'link').length, 0);
+      const pins = sc.reduce((n, s) => n + (s.hotspots || []).filter(h => h.kind === 'pin').length, 0);
+      $('#tInfo').innerHTML = `✓ ${sc.length} rooms, ${arrows} doorway arrows, ${pins} pins${Object.keys(d.pinPhotos || {}).length ? `, ${Object.keys(d.pinPhotos).length} pin photos` : ''}.`;
+    } catch { $('#tInfo').innerHTML = '<span style="color:var(--bad)">That isn\'t a tour file.</span>'; }
+    showPics(); ready();
+  };
+  const showPics = () => {
+    if (!files.size) { $('#pInfo').textContent = ''; return; }
+    if (!tour) { $('#pInfo').textContent = `${files.size} photos picked.`; return; }
+    const sc = tourScenes(tour), miss = sc.filter(s => !files.has(`p${s.id}.jpg`) || !files.has(`p${s.id}-sm.jpg`));
+    $('#pInfo').innerHTML = miss.length ? `${files.size} photos picked. <span style="color:var(--bad)">Missing for: ${esc(miss.map(s => s.n + ' ' + s.name).join(', '))}</span>` : `✓ ${files.size} photos — every room has both sizes.`;
+  };
+  $('#tPics').onchange = e => { files = new Map([...e.target.files].filter(f => /^p\d+(-sm)?\.jpg$/i.test(f.name)).map(f => [f.name.toLowerCase(), f])); showPics(); };
+  $('#tGo').onclick = async () => {
+    const sc = tourScenes(tour);
+    const want = sc.flatMap(s => [`p${s.id}.jpg`, `p${s.id}-sm.jpg`]).filter(n => files.has(n));
+    const pinPhotos = Object.entries(tour.pinPhotos || {});
+    const total = want.length + pinPhotos.length + 1; let done = 0, failed = [];
+    $('#tGo').disabled = true; $('#tProg').hidden = false;
+    const tick = txt => { $('#tProgText').textContent = `${txt} (${done} of ${total})`; $('#tBar').value = done / total; };
+    const put = async (path, body) => {
+      const { error } = await sb.storage.from('tour').upload(path, body, { upsert: true, contentType: 'image/jpeg', cacheControl: '3600' });
+      if (error) throw error;
+      for (const k of [...S.urls.keys()]) if (k === `tour|${path}`) S.urls.delete(k);
+    };
+    const queue = [...want]; tick('Uploading photos');
+    await Promise.all([0, 1, 2].map(async () => {
+      for (let n; (n = queue.shift());) {
+        try { await put(`scenes/${n}`, files.get(n)); } catch (e) { failed.push(`${n}: ${e.message}`); }
+        done++; tick('Uploading photos');
+      }
+    }));
+    const data = JSON.parse(JSON.stringify(tour)); delete data.pinPhotos;
+    const havePinPhoto = new Set();
+    for (const [pid, url] of pinPhotos) {
+      try { await put(`pins/${pid}.jpg`, await (await fetch(url)).blob()); havePinPhoto.add(pid); } catch (e) { failed.push(`pin photo: ${e.message}`); }
+      done++; tick('Uploading pin photos');
+    }
+    const old = (await loadTour(true)).data;
+    const oldPin = new Map(Object.values(old?.scenes || {}).flatMap(s => (s.hotspots || []).filter(h => h.photo).map(h => [h.id, h.photo])));
+    for (const s of Object.values(data.scenes)) for (const h of s.hotspots || []) {
+      if (h.kind !== 'pin') continue;
+      if (havePinPhoto.has(h.id)) h.photo = `pins/${h.id}.jpg`;
+      else if (h.hasPhoto && oldPin.has(h.id)) h.photo = oldPin.get(h.id);
+      delete h.hasPhoto;
+    }
+    try { await run(sb.from('house_tour').upsert({ id: 1, data })); } catch { $('#tGo').disabled = false; return; }
+    done++; tick('Saved'); tourCache = null;
+    $('#tProgText').innerHTML = failed.length ? `Saved, but ${failed.length} upload(s) failed — run it again to retry:<br>${failed.slice(0, 6).map(esc).join('<br>')}` : '✓ Tour saved. Everyone in the family can open it now.';
+    if (!failed.length) setTimeout(() => go('/tour', true), 1200);
+  };
+}
+
 // ---------- MORE / LABELS / CATEGORIES / FAMILY ----------
 function viewMore() {
   header('More'); tabs('more');
@@ -3308,6 +3535,7 @@ function viewMore() {
       <a class="locrow" href="/categories"><span class="nm">Categories</span><span class="count">${S.categories.length}</span></a>
       <a class="locrow" href="/family"><span class="nm">Family members</span><span class="count">${S.members.length}</span></a>
       <a class="locrow" href="/edit-home"><span class="nm">Edit my Home screen</span><span class="muted">›</span></a>
+      <a class="locrow" href="/tour"><span class="nm">🏠 360° house tour</span><span class="muted">walk-through, shutoffs, exits ›</span></a>
       <a class="locrow" href="/weather?from=more"><span class="nm">🌤️ Weather</span><span class="muted">${(() => { const ot = outdoorTemp(); return ot ? esc(devValue(ot).text) + ' outside' : 'not connected yet'; })()} ›</span></a>
       <a class="locrow" href="/energy"><span class="nm">⚡ Energy &amp; solar</span><span class="muted">${(() => { const e = energyState(); return e?.main ? esc(kw(watts(e.main))) + (e.solar ? ' · ☀️ ' + esc(kw(watts(e.solar))) : '') : 'not connected yet'; })()} ›</span></a>
       ${senseMain() && canControl() ? '<a class="locrow" href="/watt"><span class="nm">🔌 Watt Check</span><span class="muted">measure a device ›</span></a>' : ''}
@@ -3560,7 +3788,7 @@ async function boot() {
 }
 document.addEventListener('visibilitychange', async () => {
   if (document.visibilityState !== 'visible' || !S.me || Date.now() - S.loadedAt < 30000) return;
-  if (document.activeElement?.matches('input,textarea,select') || $('#sheet') || $('#viewer') || location.pathname === '/scan') return;
+  if (document.activeElement?.matches('input,textarea,select') || $('#sheet') || $('#viewer') || location.pathname === '/scan' || location.pathname.startsWith('/tour')) return;
   try { await loadAll(); render(); } catch {}
 });
 if ('serviceWorker' in navigator) navigator.serviceWorker.register('/sw.js').catch(() => {});

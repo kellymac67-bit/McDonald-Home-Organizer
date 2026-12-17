@@ -68,7 +68,8 @@ Open the site → **First time here? Create your password** with your email → 
 |---|---|
 | `index.html`, `app.css`, `js/app.js` | The app |
 | `js/config.js` | Supabase address and key |
-| `supabase/001_setup.sql` … `018_speak.sql` | Database setup — run all, in order, in Supabase (`015_watt_check_undo.sql` and `017_automations_undo.sql` remove those features) |
+| `supabase/001_setup.sql` … `019_house_tour.sql` | Database setup — run all, in order, in Supabase (`015_watt_check_undo.sql`, `017_automations_undo.sql` and `019_house_tour_undo.sql` remove those features) |
+| `vendor/pannellum.*` | 360° photo viewer used by the house tour (Pannellum 2.5.6, MIT licence) |
 | `repository.yaml`, `ha-bridge/` | Home Assistant add-on that connects the house to the app (see `ha-bridge/DOCS.md`) |
 | `manifest.json`, `sw.js`, `icons/` | Home-screen app support |
 | `netlify.toml` | Hosting settings (every page address opens the app) |
@@ -145,3 +146,18 @@ A *Do* step that speaks a message on Google speakers and displays (pick one or m
 3. Update the bridge to 1.2.0.
 
 **[where] in messages (app 2.21.0 / bridge 1.2.1):** each device or reading trigger has a *Called in messages* name (suggested from its room). Put `[where]` in an alert or spoken message and it becomes the name of the trigger that started it, e.g. "Water detected in the [where]" → "Water detected in the kitchen sink". A *Run now* test says "test run" there.
+
+## 360° house tour (app 2.23.0)
+More → **🏠 360° house tour**: a walk-through of the house built from Insta360 X5 photos, with doorway arrows between rooms and note pins (shutoffs, exits, hazards, safety gear, pets). A pin with a close-up photo shows it on hover and opens it full size on tap. Lists at the top jump straight to each shutoff, exit, hazard and so on. Family members only; nothing is public.
+
+**Making / changing the tour (on the PC):** open `F:\insta360 house photos 12-16-2026\Home Tour\Home Tour.html`, click *Edit tour* to add arrows, pins, close-up photos, rename or remove photos, then *Save tour file…* into the Home Tour folder (`home-tour-data.json`).
+
+**Loading it into the app (admin):**
+1. Once: run `supabase/019_house_tour.sql` in Supabase (makes the `house_tour` table and a private `tour` photo bucket).
+2. In the app: More → 360° house tour → *Load the tour* (or *Load an updated tour from the PC*).
+3. Pick `home-tour-data.json`, then select every photo in `F:\insta360 house photos 12-16-2026\Tour upload` (Ctrl+A) → *Upload and save the tour*. About 175 MB; a few minutes.
+4. Changed only arrows or pins? Pick just the tour file and skip the photos.
+
+**Photos:** `Tour upload` holds `pNN.jpg` (8192 × 4096, for computers) and `pNN-sm.jpg` (4096 × 2048, for phones) for each room still in the tour, with the tripod blended out. They are made from the full-size Insta360 exports in `Full res`. Re-shooting a room means new photos for that number — ask Claude to make them.
+
+**To remove it:** run `supabase/019_house_tour_undo.sql`, delete the `tour` bucket in Supabase Storage, and revert the "House tour" commit.
