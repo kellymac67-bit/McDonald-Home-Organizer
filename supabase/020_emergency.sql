@@ -53,6 +53,7 @@ create table if not exists private.emergency_code (
   set_by     text,
   set_at     timestamptz not null default now()
 );
+alter table private.emergency_code enable row level security;   -- no policies: only the owner (functions) can touch it
 revoke all on private.emergency_code from public, anon, authenticated;
 
 create or replace function public.set_emergency_code(p_code text) returns void
