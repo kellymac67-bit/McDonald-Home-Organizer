@@ -150,6 +150,8 @@ A *Do* step that speaks a message on Google speakers and displays (pick one or m
 ## 360° house tour (app 2.23.0)
 More → **🏠 360° house tour**: a walk-through of the house built from Insta360 X5 photos, with doorway arrows between rooms and note pins (shutoffs, exits, hazards, safety gear, pets). A pin with a close-up photo shows it on hover and opens it full size on tap. Lists at the top jump straight to each shutoff, exit, hazard and so on. Family members only; nothing is public.
 
+**Where the walk-through starts:** the Front driveway unless changed — admins pick it under *Starts at* on the tour page, or tick *The walk-through starts here* on a photo in Home Tour.html.
+
 **Making / changing the tour (on the PC):** open `F:\insta360 house photos 12-16-2026\Home Tour\Home Tour.html`, click *Edit tour* to add arrows, pins, close-up photos, rename or remove photos, then *Save tour file…* into the Home Tour folder (`home-tour-data.json`).
 
 **Loading it into the app (admin):**

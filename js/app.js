@@ -2,7 +2,7 @@
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2';
 import { SUPABASE_URL, SUPABASE_KEY, PUBLIC_URL } from './config.js';
 
-const VERSION = '2.23.0';
+const VERSION = '2.23.1';
 const recoveryLink = /type=recovery/.test(location.hash);
 const configured = /^https:\/\//.test(SUPABASE_URL) && SUPABASE_KEY && !SUPABASE_KEY.startsWith('PASTE');
 const sb = configured ? createClient(SUPABASE_URL, SUPABASE_KEY, {
@@ -3368,8 +3368,11 @@ async function viewTour() {
   const groups = [...new Set([...TOUR_GROUPS, ...scenes.map(s => s.group)])].filter(g => scenes.some(s => s.group === g));
   const pinList = kind => pins.filter(p => p.type === kind);
   const pinRows = kind => pinList(kind).map(p => `<a class="locrow" href="/tour/${esc(p.scene.id)}?pin=${esc(p.id)}"><span class="nm">${esc(p.text)}${p.photo ? ' 📷' : ''}</span><span class="muted small">${esc(p.scene.name)} ›</span></a>`).join('');
+  const start = scenes.find(s => s.id === t.data.start) || scenes.find(s => /front driveway/i.test(s.name)) || scenes[0];
   view().innerHTML = `
-    <a class="btn primary" href="/tour/${esc(scenes[0].id)}" style="width:100%">Start the walk-through</a>
+    <a class="btn primary" href="/tour/${esc(start.id)}" style="width:100%">Start the walk-through</a>
+    ${S.me.is_admin ? `<label class="small muted" style="display:flex;align-items:center;gap:8px;margin:-4px 2px 0">Starts at
+      <select id="tStart" style="flex:1;min-height:36px;padding:6px 10px">${scenes.map(s => `<option value="${esc(s.id)}" ${s.id === start.id ? 'selected' : ''}>${esc(s.name)}</option>`).join('')}</select></label>` : ''}
     ${['shutoff', 'exit', 'hazard', 'safety', 'pets'].filter(k => pinList(k).length).map(k => `
       <details class="card" ${k === 'shutoff' ? 'open' : ''}><summary class="lab" style="cursor:pointer">${esc(PIN_KIND[k][0])}${k === 'safety' ? '' : 's'} <span class="count">${pinList(k).length}</span></summary>
         <div class="list">${pinRows(k)}</div></details>`).join('')}
@@ -3378,6 +3381,11 @@ async function viewTour() {
     </div></div>`).join('')}
     <p class="small muted center">${scenes.length} rooms · ${pins.length} pins${t.updated ? ' · updated ' + esc(fmtDate(t.updated)) : ''}</p>
     ${S.me.is_admin ? '<a class="btn" href="/tour-setup">Load an updated tour from the PC</a>' : ''}`;
+  const sel = $('#tStart');
+  if (sel) sel.onchange = async () => {
+    const data = { ...t.data, start: sel.value };
+    try { await run(sb.from('house_tour').upsert({ id: 1, data })); tourCache = null; toast('Walk-through now starts at ' + t.data.scenes[sel.value].name); viewTour(); } catch {}
+  };
 }
 
 async function viewTourScene(id, params) {
@@ -3511,6 +3519,7 @@ function viewTourSetup() {
       done++; tick('Uploading pin photos');
     }
     const old = (await loadTour(true)).data;
+    if (!data.start && old?.start && data.scenes[old.start]) data.start = old.start;
     const oldPin = new Map(Object.values(old?.scenes || {}).flatMap(s => (s.hotspots || []).filter(h => h.photo).map(h => [h.id, h.photo])));
     for (const s of Object.values(data.scenes)) for (const h of s.hotspots || []) {
       if (h.kind !== 'pin') continue;
