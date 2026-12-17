@@ -179,3 +179,18 @@ Setup:
 5. Give the code to the fire district. Test it once from your phone with mobile data.
 
 **To remove it:** run `supabase/020_emergency_undo.sql`, delete the `emergency` Edge Function, and revert the "Emergency page" commit.
+
+## Smoke / CO alerts (app 2.25.0 / bridge 1.2.3)
+The 8 hardwired Kidde alarms (5 × 20SA10 smoke, 3 × 30CUA10-V smoke + CO) are interconnected; a Zooz **ZEN55 LR** on the red interconnect wire reports them to Home Assistant over Z-Wave as `binary_sensor.office_smoke_co_alarm_smoke_detected` and `…_carbon_monoxide_detected`. It can't tell which alarm went off.
+
+When any smoke, CO or gas sensor turns on, Home Assistant's **Alert: Smoke / CO** automation (made by the bridge, runs on the Pi):
+- sends a **critical alert to every phone with the Home Assistant app** (Android: alarm sound through Do Not Disturb; iPhone: critical alert) — the text says smoke or CO;
+- **turns on all lights** — lights and plug switches, but not heaters, fans, the boiler, pumps or sprinklers (the bridge log lists exactly which);
+- puts an **Unlock front door** button on the alert (automation *Unlock front door from smoke/CO alert*). Nothing unlocks by itself; the garage is left alone;
+- sends "Alarm cleared" when all alarms are clear again (the lights stay on).
+
+It also turns on the emergency page's fire mode and shows on the app's Home screen. There is no pause switch on purpose. Family members get it only if they have the Home Assistant app signed in on their phone.
+
+**Test:** hold the test button on a combo alarm (all 8 sound). Expect the smoke alert, then the CO alert as the alarm tests CO.
+
+Update: McDonald Home Bridge add-on → 1.2.3. No database change.

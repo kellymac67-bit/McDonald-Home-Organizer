@@ -9,7 +9,7 @@ import WebSocket from 'ws';
 import { createClient } from '@supabase/supabase-js';
 import { buildAutomation, autoId } from './automations.js';
 
-const VERSION = '1.2.2';
+const VERSION = '1.2.3';
 const opts = JSON.parse(fs.readFileSync(process.env.OPTIONS_FILE || '/data/options.json', 'utf8'));
 // The add-on's Home Assistant token: in the environment, or (under s6-overlay) in its container-environment file
 const readFile = f => { try { return fs.readFileSync(f, 'utf8').trim(); } catch { return ''; } };
@@ -22,7 +22,7 @@ const COMMAND_MAX_AGE_MS = 2 * 60 * 1000;   // never run a stale "turn on" after
 const MOTION_SNAPSHOT_GAP_MS = 5 * 60 * 1000;
 const SENSOR_CLASSES = new Set(['temperature', 'humidity', 'moisture', 'illuminance', 'pressure',
   'wind_speed', 'precipitation', 'precipitation_intensity', 'irradiance', 'atmospheric_pressure']);   // incl. weather station
-const BINARY_CLASSES = new Set(['door', 'window', 'opening', 'garage_door', 'moisture', 'motion', 'smoke', 'gas',
+const BINARY_CLASSES = new Set(['door', 'window', 'opening', 'garage_door', 'moisture', 'motion', 'smoke', 'carbon_monoxide', 'gas',
   'cold', 'heat', 'problem', 'safety', 'lock', 'occupancy', 'presence', 'vibration', 'tamper', 'plug', 'battery_charging']);
 const KEEP_ATTRS = ['unit_of_measurement', 'device_class', 'friendly_name', 'brightness', 'battery_level', 'current_position',
   // thermostats
@@ -293,6 +293,7 @@ async function loadSettings() {
   if (haReady) await syncGeneratorAlerts().catch(e => log("Couldn't save generator alerts into Home Assistant:", e.message));
   if (haReady) await syncSolarAlerts().catch(e => log("Couldn't save solar alerts into Home Assistant:", e.message));
   if (haReady) await syncBatteryAlerts().catch(e => log("Couldn't save camera battery alerts into Home Assistant:", e.message));
+  if (haReady) await syncSmokeAlerts().catch(e => log("Couldn't save smoke/CO alerts into Home Assistant:", e.message));
 }
 
 // ---------------------------------------------------------------- Thermostat alerts
@@ -1005,7 +1006,7 @@ function attribute(entity_id, ctx) {
 }
 const BY_HAND = { lock: 'Keypad / by hand / Schlage app', cover: 'Garage remote / wall button', switch: 'Wall switch / Kasa app',
   light: 'Wall switch / Kasa app', climate: 'At the thermostat / Google Home', binary_sensor: '' };
-const LOG_BINARY = new Set(['door', 'window', 'garage_door', 'opening', 'moisture', 'smoke', 'gas', 'plug']);
+const LOG_BINARY = new Set(['door', 'window', 'garage_door', 'opening', 'moisture', 'smoke', 'carbon_monoxide', 'gas', 'plug']);
 function noteActivity(entity_id, old_state, new_state) {
   const row = catalog.get(entity_id);
   if (!row || !old_state || !hasActivity) return;
@@ -1021,7 +1022,7 @@ function noteActivity(entity_id, old_state, new_state) {
   } else if (row.kind === 'binary_sensor') {
     if (o !== n && !bad(o) && LOG_BINARY.has(row.device_class) && ['on', 'off'].includes(n)) {
       const t = { door: ['Opened', 'Closed'], window: ['Opened', 'Closed'], garage_door: ['Opened', 'Closed'], opening: ['Opened', 'Closed'],
-        moisture: ['Water detected', 'Dry again'], smoke: ['SMOKE', 'Clear'], gas: ['GAS', 'Clear'], plug: ['Plugged in', 'Unplugged'] }[row.device_class];
+        moisture: ['Water detected', 'Dry again'], smoke: ['SMOKE', 'Clear'], carbon_monoxide: ['CARBON MONOXIDE', 'Clear'], gas: ['GAS', 'Clear'], plug: ['Plugged in', 'Unplugged'] }[row.device_class];
       event = t[n === 'on' ? 0 : 1];
     }
   } else if (row.kind === 'climate') {
@@ -1214,6 +1215,65 @@ async function syncBatteryAlerts() {
     triggers, conditions: [{ condition: 'template', value_template: "{{ not is_state('input_boolean.battery_alerts', 'off') }}" }], actions: [{ choose }] });
   battHash = hash;
   log(`Camera battery alerts saved (${list.length}: ${list.map(([, n]) => n).join(', ')})`);
+}
+
+// ---------------------------------------------------------------- Smoke / CO alerts
+// Any smoke, carbon monoxide or gas alarm in Home Assistant (the ZEN55 on the hardwired Kidde alarms): a critical
+// phone alert to EVERY phone with the Home Assistant app, all lights on (not heaters, fans or the boiler),
+// and an "Unlock front door" button on the alert. Nothing unlocks by itself. The garage is left alone.
+// No pause switch on purpose. Runs on the Pi, so it works without internet (phones need some connection).
+const SMOKE_CLASSES = ['smoke', 'carbon_monoxide', 'gas'];
+const NOT_A_LIGHT = /heat|heater|boiler|fan|circulat|alert|pump|sprinkl|valve|charg|tesla|freezer|humidor|dehumid|outlet strip|wall connector/i;
+let smokeHash = '';
+async function syncSmokeAlerts() {
+  const aid = 'mh_smoke_co_alerts', bid = 'mh_unlock_from_smoke_alert';
+  const on = r => settings.get(r.entity_id)?.enabled !== false;
+  const alarms = [...catalog.values()].filter(r => r.kind === 'binary_sensor' && SMOKE_CLASSES.includes(r.device_class));
+  const lights = [...catalog.values()].filter(r => on(r) && r.platform !== 'rachio' &&
+    (r.kind === 'light' || (r.kind === 'switch' && r.entity_id.startsWith('switch.') && !NOT_A_LIGHT.test(`${r.entity_id} ${r.name}`))))
+    .map(r => r.entity_id).sort();
+  const allLocks = [...catalog.values()].filter(r => r.kind === 'lock' && on(r));
+  const front = allLocks.filter(r => /front/i.test(`${r.entity_id} ${r.name}`));
+  const locks = (front.length ? front : allLocks).map(r => r.entity_id);
+  const phones = [...new Set([...autoInfo.phones.map(p => p.service), ...notifyTargets()])];
+  const hash = JSON.stringify([alarms.map(a => [a.entity_id, a.device_class]), lights, locks, phones, 'v1']);
+  if (hash === smokeHash) return;
+  if (!alarms.length || !phones.length) { smokeHash = hash; return; }
+  // Android: alarm_stream channel rings through Do Not Disturb. iPhone: critical alert at full volume.
+  const loud = { tag: 'mh_smoke_co', priority: 'high', ttl: 0, channel: 'alarm_stream', importance: 'high', sticky: 'true',
+    clickAction: `${APP_URL}/emergency`, url: `${APP_URL}/emergency`, push: { sound: { name: 'default', critical: 1, volume: 1.0 }, 'interruption-level': 'critical' } };
+  const button = locks.length ? { actions: [{ action: 'MH_UNLOCK_FRONT_DOOR', title: 'Unlock front door' }] } : {};
+  const send = (title, message, extra = {}) => phones.map(t => ({ action: `notify.${t}`, continue_on_error: true, data: { title, message, data: { ...loud, ...extra } } }));
+  const where = "{{ state_attr(trigger.entity_id, 'friendly_name') or trigger.entity_id }}";
+  const triggers = [], choose = [];
+  for (const dc of SMOKE_CLASSES) {
+    const ids = alarms.filter(a => a.device_class === dc).map(a => a.entity_id);
+    if (!ids.length) continue;
+    triggers.push({ trigger: 'state', entity_id: ids, to: 'on', id: dc });
+    triggers.push({ trigger: 'state', entity_id: ids, from: 'on', to: 'off', id: `${dc}_clear` });
+    const [title, msg] = { smoke: ['🔥 SMOKE ALARM', 'The smoke alarms are going off at home. Get everyone out and call 911.'],
+      carbon_monoxide: ['☠️ CARBON MONOXIDE ALARM', 'CO detected at home. Get everyone and the dogs outside into fresh air and call 911.'],
+      gas: ['⚠️ GAS ALARM', 'Gas detected at home. Get out — don\'t flip switches — and call 911 from outside.'] }[dc];
+    choose.push({ conditions: [{ condition: 'trigger', id: dc }], sequence: [
+      ...send(title, `${msg} (${where})`, button),
+      ...(lights.length ? [{ action: 'homeassistant.turn_on', target: { entity_id: lights }, continue_on_error: true }] : []) ] });
+    choose.push({ conditions: [{ condition: 'trigger', id: `${dc}_clear` }], sequence: [
+      { condition: 'template', value_template: `{{ ${JSON.stringify(ids)} | select('is_state', 'on') | list | count == 0 }}` },
+      ...send('✅ Alarm cleared', `The ${dc === 'carbon_monoxide' ? 'CO' : dc} alarm is clear again. The lights were left on.`,
+        { channel: 'Home alerts', importance: 'default', sticky: 'false', push: {} }) ] });
+  }
+  await haConfig('POST', 'automation', aid, { id: aid, alias: 'Alert: Smoke / CO', mode: 'queued',
+    description: 'Made by the McDonald Home app — smoke, CO or gas alarm: alert every phone, turn on the lights. Change it in the app code, not here.',
+    triggers, conditions: [], actions: [{ choose }] });
+  if (locks.length) await haConfig('POST', 'automation', bid, { id: bid, alias: 'Unlock front door from smoke/CO alert', mode: 'single',
+    description: 'Made by the McDonald Home app — the Unlock front door button on the smoke/CO alert.',
+    triggers: [{ trigger: 'event', event_type: 'mobile_app_notification_action', event_data: { action: 'MH_UNLOCK_FRONT_DOOR' } }],
+    conditions: [], actions: [{ action: 'lock.unlock', target: { entity_id: locks } },
+      ...locks.map(l => ({ event: 'mcdonald_home_command', event_data: { entity_id: l, action: 'unlock', by: 'the smoke/CO alert', name: catalog.get(l)?.name || l } }))] });
+  else await haConfig('DELETE', 'automation', bid).catch(() => {});
+  smokeHash = hash;
+  log(`Smoke/CO alerts saved: ${alarms.map(a => a.name).join(', ')} → ${phones.length} phone(s) (${phones.join(', ')}); ` +
+      `${lights.length} lights on (${lights.join(', ')}); unlock button for ${locks.join(', ') || 'no lock'}`);
 }
 
 // ---------------------------------------------------------------- Routines

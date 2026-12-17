@@ -2,7 +2,7 @@
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2';
 import { SUPABASE_URL, SUPABASE_KEY, PUBLIC_URL } from './config.js';
 
-const VERSION = '2.24.0';
+const VERSION = '2.25.0';
 const recoveryLink = /type=recovery/.test(location.hash);
 const configured = /^https:\/\//.test(SUPABASE_URL) && SUPABASE_KEY && !SUPABASE_KEY.startsWith('PASTE');
 const sb = configured ? createClient(SUPABASE_URL, SUPABASE_KEY, {
@@ -366,16 +366,16 @@ function devIcon(d) {
   if (d.platform === 'generac') return /batter/.test(d.entity_id) ? '🔋' : /status/.test(d.entity_id) ? '⚙️' : /warning|alarm/.test(d.entity_id) ? '⚠️' : '🔌';
   if (d.entity_id.startsWith('input_boolean.')) return '🔔';
   if (d.kind === 'sensor') return { humidity: '💧', moisture: '💧', illuminance: '☀️', pressure: '⏲️' }[d.device_class] || '🌡️';
-  if (d.kind === 'binary_sensor') return { moisture: '💧', door: '🚪', window: '🪟', garage_door: '🚗', opening: '🚪', motion: '🏃', smoke: '🔥', gas: '⚠️' }[d.device_class] || '◉';
+  if (d.kind === 'binary_sensor') return { moisture: '💧', door: '🚪', window: '🪟', garage_door: '🚗', opening: '🚪', motion: '🏃', smoke: '🔥', carbon_monoxide: '☠️', gas: '⚠️' }[d.device_class] || '◉';
   if (d.kind === 'lock') return d.state === 'locked' ? '🔒' : '🔓';
   if (d.kind === 'cover') return /garage/.test(d.device_class + d.entity_id + d.name.toLowerCase()) ? '🚗' : '🚪';
   return DEV_ICON[d.kind] || '•';
 }
 const BIN_TEXT = { door: ['Open', 'Closed'], window: ['Open', 'Closed'], opening: ['Open', 'Closed'], garage_door: ['Open', 'Closed'],
-  moisture: ['Water!', 'Dry'], motion: ['Motion', 'Clear'], occupancy: ['Occupied', 'Clear'], presence: ['Home', 'Away'], smoke: ['Smoke!', 'Clear'],
+  moisture: ['Water!', 'Dry'], motion: ['Motion', 'Clear'], occupancy: ['Occupied', 'Clear'], presence: ['Home', 'Away'], smoke: ['Smoke!', 'Clear'], carbon_monoxide: ['CO!', 'Clear'],
   gas: ['Gas!', 'Clear'], cold: ['Cold!', 'OK'], heat: ['Hot!', 'OK'], problem: ['Problem', 'OK'], safety: ['Unsafe', 'OK'], lock: ['Unlocked', 'Locked'],
   vibration: ['Vibration', 'Still'], tamper: ['Tampered', 'OK'] };
-const ALARM_CLASSES = ['moisture', 'smoke', 'gas', 'cold', 'heat', 'problem', 'safety', 'tamper'];
+const ALARM_CLASSES = ['moisture', 'smoke', 'carbon_monoxide', 'gas', 'cold', 'heat', 'problem', 'safety', 'tamper'];
 function devValue(d) {
   const st = d.state;
   if (!st || st === 'unavailable' || st === 'unknown') return { text: 'Offline', cls: 'off' };
@@ -2259,7 +2259,7 @@ function stateOpts(d) {
     if (['door', 'window', 'opening', 'garage_door'].includes(dc)) return [['on', 'Open'], ['off', 'Closed']];
     if (dc === 'plug') return [['on', 'Plugged in'], ['off', 'Unplugged']];
     if (['motion', 'occupancy', 'presence'].includes(dc)) return [['on', 'Motion'], ['off', 'No motion']];
-    if (['smoke', 'gas', 'safety', 'problem'].includes(dc)) return [['on', 'Alarm / problem'], ['off', 'Clear']];
+    if (['smoke', 'carbon_monoxide', 'gas', 'safety', 'problem'].includes(dc)) return [['on', 'Alarm / problem'], ['off', 'Clear']];
   }
   return [['on', 'On'], ['off', 'Off']];
 }
