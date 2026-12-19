@@ -103,11 +103,11 @@ function page() {
     ${I.people ? `<div class="card"><div class="lab">Who lives here</div><p class="pre">${esc(I.people)}</p></div>` : ''}
     ${contacts.length ? `<div class="card"><div class="lab">Call</div>${contacts.map(c => `<div class="row"><span>${esc(c.name)}</span>${c.phone ? `<a class="tel" href="tel:${esc(String(c.phone).replace(/[^\d+]/g, ''))}">${esc(c.phone)}</a>` : ''}</div>`).join('')}</div>` : ''}
     ${I.entry ? `<div class="card"><div class="lab">Getting in</div><p class="pre">${esc(I.entry)}</p></div>` : ''}
+    ${I.notes ? `<div class="card"><div class="lab">Notes</div><p class="pre">${esc(I.notes)}</p></div>` : ''}
     ${plans.length ? `<div class="card"><div class="lab">Floor plans <span class="s">(tap to zoom)</span></div>${plans.map((pl, i) => `<div class="s" style="margin:${i ? 14 : 4}px 0 4px;font-weight:700">${esc(pl.label)}</div><img class="plan" data-plan="${i}" src="${esc(pl.url)}" alt="${esc(pl.label)} floor plan">`).join('')}</div>` : ''}
     ${['shutoff', 'exit', 'hazard', 'safety', 'pets', 'note'].filter(k => list(k).length).map(k => `
       <details class="card" ${['shutoff', 'hazard'].includes(k) ? 'open' : ''}><summary class="lab">${esc(KIND[k][0])} (${list(k).length})</summary>
       ${list(k).map(p => `<a class="row" href="#" data-s="${esc(p.scene.id)}" data-p="${esc(p.id)}"><span style="display:flex;align-items:center"><span class="dot t-${k}">${KIND[k][1]}</span>${esc(p.text)}${p.photo ? ' 📷' : ''}</span><span class="s">${esc(p.scene.name)} ›</span></a>`).join('')}</details>`).join('')}
-    ${I.notes ? `<div class="card"><div class="lab">Notes</div><p class="pre">${esc(I.notes)}</p></div>` : ''}
     <p class="small muted center">Photo links work for ${D.expiresInHours || 3} hours — reload the page after that.</p>`;
   $('#walk') && ($('#walk').onclick = () => tour(T.start));
   main.querySelectorAll('[data-plan]').forEach(im => im.onclick = () => { const pl = plans[+im.dataset.plan]; photo(pl.url, pl.label); });
