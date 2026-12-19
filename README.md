@@ -194,3 +194,14 @@ It also turns on the emergency page's fire mode and shows on the app's Home scre
 **Test:** hold the test button on a combo alarm (all 8 sound). Expect the smoke alert, then the CO alert as the alarm tests CO.
 
 Update: McDonald Home Bridge add-on → 1.2.3. No database change.
+
+## Floor plans per floor (app 2.26.0)
+The emergency page shows one plan per floor — **Main floor, Upper level, Basement**, in that order — each tap-to-zoom.
+The pictures come from `Tallman Ln Floor Plansv3.dxf` (Dropbox › 0-22150 SE Tallman Ln › 0-Floor Plans), one PNG per floor (`Floor plan - Main floor.png` etc., same folder). Changed the drawing? Export a new DXF and ask Claude to redo the PNGs.
+
+Setup:
+1. Run `supabase/021_floor_plans.sql` in Supabase (keeps the old single plan as an "older plan" you can remove).
+2. Supabase → Edge Functions → **emergency** → paste the new `supabase/functions/emergency/index.ts` → Deploy (Verify JWT stays off).
+3. App: More → 🚒 Emergency page → Floor plans → **Add** under each floor → pick that floor's PNG.
+
+**Undo:** run `supabase/021_floor_plans_undo.sql` and revert the "Floor plans per floor" commit.

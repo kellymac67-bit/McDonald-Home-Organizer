@@ -80,7 +80,9 @@ Deno.serve(async (req) => {
       paths.push(`scenes/p${s.id}.jpg`, `scenes/p${s.id}-sm.jpg`);
       return { id: s.id, name: s.name, group: s.group, hotspots };
     });
-    if (info.floorplan_path) paths.push(info.floorplan_path);
+    const plans: { label: string; path: string }[] = (Array.isArray(info.floorplans) && info.floorplans.length ? info.floorplans
+      : info.floorplan_path ? [{ label: "Floor plan", path: info.floorplan_path }] : []).filter((x: any) => x && x.path);
+    for (const pl of plans) paths.push(pl.path);
     const urls: Record<string, string> = {};
     for (let i = 0; i < paths.length; i += 100) {
       const { data } = await admin.storage.from("tour").createSignedUrls(paths.slice(i, i + 100), URL_HOURS * 3600);
@@ -92,7 +94,8 @@ Deno.serve(async (req) => {
     return json({
       fireOn: info.fire_on, fireUntil: info.fire_until,
       info: { people: info.people, contacts: info.contacts, entry: info.entry, notes: info.notes,
-              floorplan: info.floorplan_path ? urls[info.floorplan_path] || null : null },
+              floorplans: plans.map((pl) => ({ label: pl.label || "Floor plan", url: urls[pl.path] || null })).filter((pl) => pl.url),
+              floorplan: plans[0] ? urls[plans[0].path] || null : null },
       tour: { start, scenes, urls },
       expiresInHours: URL_HOURS,
     }, 200, h);

@@ -2,7 +2,7 @@
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2';
 import { SUPABASE_URL, SUPABASE_KEY, PUBLIC_URL } from './config.js';
 
-const VERSION = '2.25.0';
+const VERSION = '2.26.0';
 const recoveryLink = /type=recovery/.test(location.hash);
 const configured = /^https:\/\//.test(SUPABASE_URL) && SUPABASE_KEY && !SUPABASE_KEY.startsWith('PASTE');
 const sb = configured ? createClient(SUPABASE_URL, SUPABASE_KEY, {
@@ -270,7 +270,8 @@ async function shrink(file, max, quality) {
     const img = await new Promise((res, rej) => { const i = new Image(); i.onload = () => res(i); i.onerror = rej; i.src = url; });
     const s = Math.min(1, max / Math.max(img.naturalWidth, img.naturalHeight));
     const c = document.createElement('canvas'); c.width = Math.round(img.naturalWidth * s); c.height = Math.round(img.naturalHeight * s);
-    c.getContext('2d').drawImage(img, 0, 0, c.width, c.height);
+    const g = c.getContext('2d'); g.fillStyle = '#fff'; g.fillRect(0, 0, c.width, c.height);   // see-through PNGs → white, not black
+    g.drawImage(img, 0, 0, c.width, c.height);
     return await new Promise(r => c.toBlob(r, 'image/jpeg', quality));
   } finally { URL.revokeObjectURL(url); }
 }
@@ -3542,6 +3543,7 @@ async function emergQr(text) {
   const q = qrcode(0, 'M'); q.addData(text); q.make();
   return q.createSvgTag({ cellSize: 6, margin: 2, scalable: true });
 }
+const PLAN_FLOORS = ['Main floor', 'Upper level', 'Basement'];
 async function viewEmergency() {
   header('Emergency page', { backBtn: true }); tabs('more');
   if (!S.me.is_admin) { view().innerHTML = '<div class="card">Only an admin can set up the emergency page.</div>'; return; }
@@ -3553,6 +3555,7 @@ async function viewEmergency() {
   const fireOn = E.fire_until && Date.parse(E.fire_until) > Date.now();
   const hrs = m => m % 60 ? `${m} min` : `${m / 60} hour${m === 60 ? '' : 's'}`;
   const contacts = [...(E.contacts || []), {}, {}, {}, {}].slice(0, 4);
+  const hasPlans = 'floorplans' in E, plans = hasPlans ? (E.floorplans || []) : E.floorplan_path ? [{ label: 'Floor plan', path: E.floorplan_path }] : [];
   view().innerHTML = `
     <div class="card"><h2>Emergency page</h2>
       <p class="small" style="margin:0">Fire and EMS scan the QR sign at the entry and type the code you gave the fire district. They see the house tour (minus <i>Family only</i> photos), the shutoff, exit, hazard, safety and pet pins, and the info below — nothing else in the app. You get a phone alert every time it's opened.</p>
@@ -3573,10 +3576,14 @@ async function viewEmergency() {
       <label class="lab" for="eEntry">Getting in</label><textarea id="eEntry" rows="3" placeholder="Gate code, key box, which door to use…">${esc(E.entry)}</textarea>
       <label class="lab" for="eNotes">Other notes</label><textarea id="eNotes" rows="2" placeholder="Anything else a crew should know">${esc(E.notes)}</textarea>
       <button class="btn primary" id="eSave">Save</button></div>
-    <div class="card"><h2>Floor plan</h2>
-      ${E.floorplan_path ? '<img id="ePlan" style="width:100%;border-radius:10px;background:var(--surface-2)" alt="Floor plan">' : '<p class="small muted" style="margin:0">None yet. A phone photo of a hand sketch is fine.</p>'}
-      <input type="file" id="ePlanFile" accept="image/*" hidden>
-      <div class="row"><button class="btn" id="ePlanPick">${E.floorplan_path ? 'Replace' : 'Add a floor plan'}</button>${E.floorplan_path ? '<button class="btn danger" id="ePlanDel">Remove</button>' : ''}</div></div>
+    <div class="card"><h2>Floor plans</h2>
+      <p class="small muted" style="margin:0">One picture per floor (PNG or JPG). Responders see them in this order; tap to zoom.</p>
+      ${hasPlans ? '' : '<p class="small" style="margin:0"><b>Run <code>supabase/021_floor_plans.sql</code></b> in Supabase to add a plan for each floor.</p>'}
+      ${PLAN_FLOORS.map((fl, i) => { const pl = plans.find(x => x.label === fl); return `<div class="lab" style="margin-top:6px">${esc(fl)}</div>
+        ${pl ? `<img data-planimg="${i}" style="width:100%;border-radius:10px;background:var(--surface-2)" alt="${esc(fl)} floor plan">` : '<p class="small muted" style="margin:0">None yet.</p>'}
+        <div class="row"><button class="btn sm" data-planpick="${i}" ${hasPlans ? '' : 'disabled'}>${pl ? 'Replace' : 'Add'}</button>${pl ? `<button class="btn sm danger" data-plandel="${i}">Remove</button>` : ''}</div>`; }).join('')}
+      ${plans.filter(x => !PLAN_FLOORS.includes(x.label)).map(x => `<div class="small muted">Older plan “${esc(x.label)}” — <a href="#" data-planold="${esc(x.path)}">remove</a></div>`).join('')}
+      <input type="file" id="ePlanFile" accept="image/*" hidden></div>
     <div class="card" style="padding:10px 14px 4px"><h2>Recent visits</h2><div class="list">
       ${(views || []).map(v => `<div class="locrow" style="grid-template-columns:1fr auto"><span class="nm">${esc(EMERG_EVENTS[v.event] || v.event)}${v.event === 'fire_on' ? ' ' + esc(v.agent) : ''}</span><span class="muted small">${esc(fmtWhen(v.at))}</span></div>`).join('') || '<p class="small muted">Nobody has opened it yet.</p>'}
     </div></div>`;
@@ -3595,20 +3602,30 @@ async function viewEmergency() {
     const contacts = [0, 1, 2, 3].map(i => ({ name: $(`[data-cn="${i}"]`).value.trim(), phone: $(`[data-cp="${i}"]`).value.trim() })).filter(c => c.name || c.phone);
     await save({ people: $('#ePeople').value.trim(), contacts, entry: $('#eEntry').value.trim(), notes: $('#eNotes').value.trim() }, 'Saved');
   };
-  if (E.floorplan_path) tourUrl(E.floorplan_path).then(u => { const i = $('#ePlan'); if (i) i.src = u; i && (i.onclick = () => openTourPhoto(E.floorplan_path, 'Floor plan')); }).catch(() => {});
-  $('#ePlanPick').onclick = () => $('#ePlanFile').click();
+  PLAN_FLOORS.forEach((fl, i) => { const pl = plans.find(x => x.label === fl); if (pl) tourUrl(pl.path).then(u => { const im = $(`[data-planimg="${i}"]`); if (im) { im.src = u; im.onclick = () => openTourPhoto(pl.path, `${fl} floor plan`); } }).catch(() => {}); });
+  const savePlans = async (list, msg) => { const order = l => PLAN_FLOORS.indexOf(l.label) < 0 ? 99 : PLAN_FLOORS.indexOf(l.label);
+    await save({ floorplans: [...list].sort((a, b) => order(a) - order(b)), floorplan_path: null }, msg); viewEmergency(); };
+  let pickFloor = null;
+  view().querySelectorAll('[data-planpick]').forEach(b => b.onclick = () => { pickFloor = PLAN_FLOORS[+b.dataset.planpick]; $('#ePlanFile').click(); });
   $('#ePlanFile').onchange = async e => {
-    const f = e.target.files[0]; if (!f) return;
+    const f = e.target.files[0]; if (!f || !pickFloor) return;
     toast('Uploading…', 8000);
-    const blob = await shrink(f, 2600, 0.85), path = `emergency/floorplan-${Date.now()}.jpg`;
+    const blob = await shrink(f, 3200, 0.9), path = `emergency/plan-${pickFloor.toLowerCase().replace(/\W+/g, '-')}-${Date.now()}.jpg`;
     const { error } = await sb.storage.from('tour').upload(path, blob, { contentType: 'image/jpeg', upsert: true });
     if (error) return toast(error.message, 4000);
-    if (E.floorplan_path) sb.storage.from('tour').remove([E.floorplan_path]).catch(() => {});
-    await save({ floorplan_path: path }, 'Floor plan saved'); viewEmergency();
+    const old = plans.filter(x => x.label === pickFloor).map(x => x.path);
+    if (old.length) sb.storage.from('tour').remove(old).catch(() => {});
+    await savePlans([...plans.filter(x => x.label !== pickFloor), { label: pickFloor, path }], `${pickFloor} plan saved`);
   };
-  $('#ePlanDel') && ($('#ePlanDel').onclick = async () => {
-    if (!confirm('Remove the floor plan?')) return;
-    await sb.storage.from('tour').remove([E.floorplan_path]); await save({ floorplan_path: null }, 'Removed'); viewEmergency();
+  view().querySelectorAll('[data-plandel]').forEach(b => b.onclick = async () => {
+    const fl = PLAN_FLOORS[+b.dataset.plandel]; if (!confirm(`Remove the ${fl} plan?`)) return;
+    sb.storage.from('tour').remove(plans.filter(x => x.label === fl).map(x => x.path)).catch(() => {});
+    await savePlans(plans.filter(x => x.label !== fl), 'Removed');
+  });
+  view().querySelectorAll('[data-planold]').forEach(a => a.onclick = async e => { e.preventDefault();
+    if (!confirm('Remove this older floor plan?')) return;
+    sb.storage.from('tour').remove([a.dataset.planold]).catch(() => {});
+    await savePlans(plans.filter(x => x.path !== a.dataset.planold), 'Removed');
   });
   $('#ePrint').onclick = async () => {
     const svg = await emergQr(link), w = window.open('', '_blank');
