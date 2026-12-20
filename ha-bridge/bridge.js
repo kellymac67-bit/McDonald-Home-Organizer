@@ -9,7 +9,7 @@ import WebSocket from 'ws';
 import { createClient } from '@supabase/supabase-js';
 import { buildAutomation, autoId } from './automations.js';
 
-const VERSION = '1.2.3';
+const VERSION = '1.2.4';
 const opts = JSON.parse(fs.readFileSync(process.env.OPTIONS_FILE || '/data/options.json', 'utf8'));
 // The add-on's Home Assistant token: in the environment, or (under s6-overlay) in its container-environment file
 const readFile = f => { try { return fs.readFileSync(f, 'utf8').trim(); } catch { return ''; } };
@@ -1545,6 +1545,26 @@ async function emergencyAlerts() {
   }
 }
 
+// ---------------------------------------------------------------- Unlock PIN lockouts
+// 022_unlock_pin.sql logs 5 wrong unlock PINs in a row in pin_alerts. Each becomes a phone alert. Quiet if 022 isn't installed.
+let pinOff = false;
+async function pinAlerts() {
+  if (pinOff || !haReady) return;
+  const { data, error } = await sb.from('pin_alerts').select('id, at, email').eq('notified', false).order('id').limit(10);
+  if (error) { if (/pin_alerts|does not exist|schema cache/i.test(error.message)) pinOff = true; else log('PIN alerts:', error.message); return; }
+  for (const v of data || []) {
+    const when = new Date(v.at).toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit', timeZone: 'America/Los_Angeles' });
+    for (const t of notifyTargets()) {
+      await haCall({ type: 'call_service', domain: 'notify', service: t, service_data: { title: '⚠️ Wrong unlock PINs',
+        message: `5 wrong PINs were entered for ${v.email} at ${when}. Unlocking is blocked for that person for 15 minutes.`,
+        data: { tag: `mh_pin_${v.id}`, priority: 'high', ttl: 0, channel: 'Home alerts', clickAction: `${APP_URL}/activity`, url: `${APP_URL}/activity` } } })
+        .catch(e => log(`PIN alert to ${t}:`, e.message));
+    }
+    ok(await sb.from('pin_alerts').update({ notified: true }).eq('id', v.id), 'Marking PIN alert sent');
+    log(`Unlock PIN lockout alert sent for ${v.email}`);
+  }
+}
+
 const every = (ms, fn) => setInterval(() => fn().catch(e => log(e.message)), ms);
 
 // ---------------------------------------------------------------- Start
@@ -1571,6 +1591,7 @@ setTimeout(() => loadRoutines().catch(e => log('Routines:', e.message)), 8000);
 every(30e3, syncHeat);
 every(15e3, syncAutomations);
 every(10e3, emergencyAlerts);
+every(10e3, pinAlerts);
 setTimeout(() => syncAutomations().catch(e => log('Automations:', e.message)), 12000);
 setTimeout(() => syncHeat().catch(e => log('Heat control:', e.message)), 10000);
 if (useMonnit) { monnitRound().catch(e => log('Monnit:', e.message)); every(5 * 60e3, monnitRound); }

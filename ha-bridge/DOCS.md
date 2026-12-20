@@ -9,6 +9,7 @@ Connects Home Assistant to the McDonald Home Organizer app **without opening any
 
 ## What it accepts from the app
 - Switch and light **on / off / toggle**, **take a snapshot**, **lock / unlock** and **open / close** (only for people allowed to use doors), scenes, and **thermostat changes** (temperature, mode, Eco — only for people with *Can control*). Sirens can't be operated from the app.
+- **Unlock / open** need the person's 4-digit PIN in the app (checked in the database, `supabase/022_unlock_pin.sql`). 5 wrong PINs in a row send a phone alert (1.2.4).
 - Commands older than 2 minutes are ignored (so a "turn on" sent while the house was offline doesn't fire hours later).
 
 ## Automations (1.1.0)

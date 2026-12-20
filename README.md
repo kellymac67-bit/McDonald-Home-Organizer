@@ -68,7 +68,7 @@ Open the site → **First time here? Create your password** with your email → 
 |---|---|
 | `index.html`, `app.css`, `js/app.js` | The app |
 | `js/config.js` | Supabase address and key |
-| `supabase/001_setup.sql` … `020_emergency.sql` | Database setup — run all, in order, in Supabase (`015_watt_check_undo.sql`, `017_automations_undo.sql`, `019_house_tour_undo.sql` and `020_emergency_undo.sql` remove those features) |
+| `supabase/001_setup.sql` … `022_unlock_pin.sql` | Database setup — run all, in order, in Supabase (`015_watt_check_undo.sql`, `017_automations_undo.sql`, `019_house_tour_undo.sql` and `020_emergency_undo.sql` remove those features) |
 | `emergency.html`, `supabase/functions/emergency/` | Emergency page for fire / EMS (opened at /e) and its Edge Function |
 | `vendor/qrcode.mjs` | QR code maker for the emergency sign (qrcode-generator, MIT licence) |
 | `vendor/pannellum.*` | 360° photo viewer used by the house tour (Pannellum 2.5.6, MIT licence) |
@@ -205,3 +205,18 @@ Setup:
 3. App: More → 🚒 Emergency page → Floor plans → **Add** under each floor → pick that floor's PNG.
 
 **Undo:** run `supabase/021_floor_plans_undo.sql` and revert the "Floor plans per floor" commit.
+
+## Unlock PIN (app 2.27.0, bridge 1.2.4)
+**Unlock** (doors) and **Open** (garage) ask for the person's own 4-digit PIN. **Lock** and **Close** stay one tap.
+- Each person with *Can lock/unlock doors and open the garage* sets a PIN under More → 🔑 My unlock PIN, or is asked to set one the first time they unlock. 1111, 1234-style runs are refused. Changing a PIN needs the old one.
+- The PIN is checked in the database, stored only as a scrambled hash (nobody can read it, admins included). Since 022 the database refuses any unlock/open that didn't go through the PIN check.
+- 5 wrong PINs in a row block that person's unlocking for 15 minutes, add *Blocked — 5 wrong PINs* to the Activity log, and send a phone alert (bridge 1.2.4).
+- Admins: More → Family members → tap a person → **Reset PIN** clears a forgotten PIN or a block.
+- Not covered: automation *Ask to unlock/open* phone buttons and the smoke/CO alert's *Unlock front door* button work as before (the emergency one on purpose).
+
+Setup:
+1. Run `supabase/022_unlock_pin.sql` in Supabase. (Until then the app unlocks with the old confirm.)
+2. Update the McDonald Home Bridge add-on to 1.2.4 (for the lockout phone alert).
+3. Each person: More → 🔑 My unlock PIN.
+
+**Undo:** run `supabase/022_unlock_pin_undo.sql` and revert the "Unlock PIN" commit.

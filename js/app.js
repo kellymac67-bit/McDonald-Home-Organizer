@@ -2,7 +2,7 @@
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2';
 import { SUPABASE_URL, SUPABASE_KEY, PUBLIC_URL } from './config.js';
 
-const VERSION = '2.26.0';
+const VERSION = '2.27.0';
 const recoveryLink = /type=recovery/.test(location.hash);
 const configured = /^https:\/\//.test(SUPABASE_URL) && SUPABASE_KEY && !SUPABASE_KEY.startsWith('PASTE');
 const sb = configured ? createClient(SUPABASE_URL, SUPABASE_KEY, {
@@ -546,13 +546,21 @@ function wireDevices(root, redraw) {
       await sleep(ok ? 3000 : 0); await loadDevices().catch(() => {}); redraw();
     };
     if (act === 'lock') return go_();
-    const s = sheet(`<h3>Unlock ${esc(devName(d))}?</h3><p class="small muted" style="margin:0">The door unlocks right away. You'll get a phone alert saying who unlocked it.</p>
-      <button class="btn primary" id="uYes">Unlock</button><button class="btn" id="uNo">Cancel</button>`);
-    $('#uYes', s).onclick = go_; $('#uNo', s).onclick = closeSheet;
+    (async () => {
+      const ok = await unlockWithPin(d, 'unlock');
+      if (ok) { b.disabled = true; b.textContent = 'Unlocking…'; toast(`${devName(d)} unlocked`); }
+      await sleep(ok ? 3000 : 0); await loadDevices().catch(() => {}); redraw();
+    })();
   });
   $$('[data-cover]', root).forEach(b => b.onclick = () => {
     const d = S.devices.find(x => x.entity_id === b.dataset.cover); if (!d) return;
     const act = b.dataset.act;
+    if (act === 'open') return (async () => {
+      const ok = await unlockWithPin(d, 'open');
+      if (ok) { b.disabled = true; b.textContent = 'Opening…'; toast(`${devName(d)} opening`); }
+      await sleep(ok ? 4000 : 0); await loadDevices().catch(() => {}); redraw();
+      if (ok) setTimeout(async () => { await loadDevices().catch(() => {}); redraw(); }, 15000);
+    })();
     const s = sheet(`<h3>${act === 'open' ? 'Open' : 'Close'} ${esc(devName(d))}?</h3>
       <p class="small muted" style="margin:0">${act === 'close' ? 'Make sure nothing and nobody is in the doorway. ' : ''}You'll get a phone alert saying who ${act === 'open' ? 'opened' : 'closed'} it.</p>
       <button class="btn primary" id="cYes">${act === 'open' ? 'Open' : 'Close'} the door</button><button class="btn" id="cNo">Cancel</button>`);
@@ -713,6 +721,10 @@ async function sendCommand(d, action) {
   if (!bridgeOnline()) toast('The house looks offline — trying anyway…', 3000);
   let row;
   try { row = await run(sb.from('ha_commands').insert({ entity_id: d.entity_id, action }).select().single()); } catch { return false; }
+  return waitCommand(row.id, action);
+}
+async function waitCommand(id, action) {
+  const row = { id };
   for (let i = 0; i < (action === 'snapshot' ? 50 : 20); i++) {
     await sleep(1000);
     const { data } = await sb.from('ha_commands').select('status, result').eq('id', row.id).maybeSingle();
@@ -721,6 +733,82 @@ async function sendCommand(d, action) {
   }
   toast('No answer from the house yet — it may be offline', 4000);
   return false;
+}
+// ---------- Unlock PIN (needs supabase/022_unlock_pin.sql) ----------
+// Unlock and Open garage ask for the person's own 4-digit PIN; the database checks it, not the phone.
+const noPinSql = e => /unlock_with_pin|set_my_pin|pin_status|function .* does not exist|schema cache/i.test(e?.message || '');
+function pinPad(title, sub, err = '') {
+  return new Promise(resolve => {
+    let pin = '', done = false;
+    const s = sheet(`<h3>${title}</h3><p class="small muted" style="margin:0">${sub}</p>
+      <div id="pDots" style="display:flex;justify-content:center;gap:16px;font-size:28px;min-height:36px"></div>
+      <div id="pMsg" class="small center" style="color:#c0392b;min-height:18px">${esc(err)}</div>
+      <div style="display:grid;grid-template-columns:repeat(3,1fr);gap:10px;max-width:300px;width:100%;margin:0 auto">
+        ${[1, 2, 3, 4, 5, 6, 7, 8, 9].map(n => `<button class="btn" data-k="${n}" style="font-size:22px;padding:14px 0">${n}</button>`).join('')}
+        <button class="btn" data-k="x" style="padding:14px 0">Cancel</button>
+        <button class="btn" data-k="0" style="font-size:22px;padding:14px 0">0</button>
+        <button class="btn" data-k="b" style="padding:14px 0" aria-label="Delete">⌫</button>
+      </div>`);
+    const dots = () => { $('#pDots', s).textContent = [0, 1, 2, 3].map(i => i < pin.length ? '●' : '○').join(' '); };
+    const finish = v => { if (done) return; done = true; document.removeEventListener('keydown', key); resolve(v); };
+    const press = k => {
+      if (done) return;
+      if (k === 'x') { closeSheet(); return finish(null); }
+      if (k === 'b') pin = pin.slice(0, -1); else if (pin.length < 4) pin += k;
+      $('#pMsg', s).textContent = ''; dots();
+      if (pin.length === 4) setTimeout(() => finish({ pin }), 120);
+    };
+    const key = e => { if (/^[0-9]$/.test(e.key)) press(e.key); else if (e.key === 'Backspace') press('b'); else if (e.key === 'Escape') press('x'); };
+    document.addEventListener('keydown', key);
+    $$('[data-k]', s).forEach(b => b.onclick = () => press(b.dataset.k));
+    $('#sheet').addEventListener('click', e => { if (e.target.id === 'sheet') finish(null); });
+    dots();
+  });
+}
+// Set or change my PIN. Resolves true when saved.
+async function setMyPin(hasPin) {
+  let old = null;
+  if (hasPin) { const o = await pinPad('Current PIN', 'Enter your current unlock PIN.'); if (!o) return false; old = o.pin; }
+  for (;;) {
+    const a = await pinPad(hasPin ? 'New PIN' : 'Set your unlock PIN', "Pick 4 numbers. You'll enter them to unlock a door or open the garage. Avoid 1111 or 1234.");
+    if (!a) return false;
+    const b = await pinPad('Enter it again', 'Type the same 4 numbers to confirm.');
+    if (!b) return false;
+    if (a.pin !== b.pin) { toast("Those didn't match — try again", 3000); continue; }
+    const { data, error } = await sb.rpc('set_my_pin', { p_pin: a.pin, p_old: old });
+    if (error) { closeSheet(); toast(noPinSql(error) ? 'Run 022_unlock_pin.sql in Supabase first' : error.message, 5000); return false; }
+    if (!data?.ok) { closeSheet(); toast(data?.msg || "That didn't work", 4000); if (/current PIN|permission|wrong PINs/i.test(data?.msg || '')) return false; continue; }
+    closeSheet(); toast('Unlock PIN saved'); return true;
+  }
+}
+// Unlock a door or open the garage. Returns true when the house did it.
+async function unlockWithPin(d, action) {
+  const verb = action === 'open' ? 'Open' : 'Unlock';
+  let err = '';
+  for (;;) {
+    const r = await pinPad(`${verb} ${esc(devName(d))}`,
+      `Enter your 4-digit PIN. ${action === 'open' ? 'Make sure the doorway is clear. ' : ''}You'll get a phone alert saying who did it.`, err);
+    if (!r) return false;
+    const { data, error } = await sb.rpc('unlock_with_pin', { p_entity: d.entity_id, p_action: action, p_pin: r.pin });
+    if (error) {
+      closeSheet();
+      if (noPinSql(error)) return sendCommand(d, action);   // 022 not run in Supabase yet: works as before
+      toast(error.message, 4000); return false;
+    }
+    if (data?.no_pin) {
+      closeSheet();
+      if (!confirm("You haven't set an unlock PIN yet. Set one now?")) return false;
+      if (!await setMyPin(false)) return false;
+      continue;
+    }
+    if (!data?.ok) {
+      if (data?.locked) { closeSheet(); toast(data.msg, 6000); return false; }
+      err = data?.msg || 'Wrong PIN'; continue;
+    }
+    closeSheet();
+    if (!bridgeOnline()) toast('The house looks offline — trying anyway…', 3000);
+    return waitCommand(data.id, action);
+  }
 }
 function openImage(path, caption) {
   const v = document.createElement('div'); v.className = 'viewer'; v.id = 'viewer';
@@ -3645,6 +3733,7 @@ function viewMore() {
     <div class="card" style="padding:4px 14px"><div class="list">
       <a class="locrow" href="/labels"><span class="nm">Labels to print</span><span class="count">${unl}</span></a>
       <a class="locrow" href="/categories"><span class="nm">Categories</span><span class="count">${S.categories.length}</span></a>
+      ${canUnlock() ? '<a class="locrow" href="#" id="myPin"><span class="nm">🔑 My unlock PIN</span><span class="muted" id="myPinSt">set or change ›</span></a>' : ''}
       <a class="locrow" href="/family"><span class="nm">Family members</span><span class="count">${S.members.length}</span></a>
       <a class="locrow" href="/edit-home"><span class="nm">Edit my Home screen</span><span class="muted">›</span></a>
       <a class="locrow" href="/tour"><span class="nm">🏠 360° house tour</span><span class="muted">walk-through, shutoffs, exits ›</span></a>
@@ -3677,6 +3766,16 @@ function viewMore() {
     downloadCsv(`home-organizer-${new Date().toISOString().slice(0, 10)}.csv`, rows);
   };
   $('#refresh').onclick = async () => { await loadAll(); toast('Up to date'); viewMore(); };
+  const mp = $('#myPin');
+  if (mp) {
+    let has = false;
+    sb.rpc('pin_status').then(({ data }) => {
+      if (!data) return;
+      has = !!data.find(x => x.email === S.me.email)?.has_pin;
+      const st = $('#myPinSt'); if (st) st.textContent = has ? 'change ›' : 'not set yet ›';
+    });
+    mp.onclick = async e => { e.preventDefault(); if (await setMyPin(has)) viewMore(); };
+  }
   $('#out').onclick = async () => { await sb.auth.signOut(); location.href = '/'; };
 }
 function downloadCsv(name, rows) {
@@ -3767,6 +3866,8 @@ function viewFamily() {
     ${admin ? '<button class="btn primary" id="addM">＋ Add a family member</button>' : ''}
     <p class="small muted">Family members sign in with the email listed here — they get a code by email, no password. Send them the app link: <b>${esc(base())}</b></p>`;
   if (!admin) return;
+  const pins = new Map();
+  sb.rpc('pin_status').then(({ data }) => { for (const x of data || []) pins.set(x.email, x); });
   const edit = m => {
     const self = m?.email === S.me.email;
     const s = sheet(`<h3>${m ? 'Edit family member' : 'Add a family member'}</h3>
@@ -3778,6 +3879,7 @@ function viewFamily() {
       <label class="chk"><input type="checkbox" id="mUnl" ${m?.can_unlock ? 'checked' : ''}> Can lock/unlock doors and open the garage</label>
       ${'can_automate' in (S.me || {}) ? `<label class="chk"><input type="checkbox" id="mAut" ${m?.can_automate ? 'checked' : ''}> Can make automations</label>` : ''}
       <label class="chk"><input type="checkbox" id="mAdm" ${m?.is_admin ? 'checked' : ''} ${self ? 'disabled' : ''}> Admin (can manage family and categories)</label>
+      ${m && pins.has(m.email) ? `<div class="row small" style="align-items:center"><span class="grow">🔑 Unlock PIN: <b>${pins.get(m.email).has_pin ? (pins.get(m.email).locked_until ? 'blocked after wrong tries' : 'set') : 'not set yet'}</b></span>${pins.get(m.email).has_pin ? '<button class="btn sm" id="mPin">Reset PIN</button>' : ''}</div>` : ''}
       <div class="row"><button class="btn primary grow" id="mSave">Save</button>${m && !self ? '<button class="btn danger" id="mDel">Remove</button>' : ''}</div>`);
     $('#mSave', s).onclick = async () => {
       const row = { name: $('#mName', s).value.trim(), see_private: $('#mPriv', s).checked, see_cameras: $('#mCam', s).checked, can_control: $('#mCtl', s).checked };
@@ -3791,6 +3893,12 @@ function viewFamily() {
         S.members.push(await run(sb.from('members').insert(row).select().single()));
       }
       closeSheet(); toast('Saved'); viewFamily();
+    };
+    const rp = $('#mPin', s); if (rp) rp.onclick = async () => {
+      if (!confirm(`Clear ${m.name || m.email}'s unlock PIN? They'll set a new one the next time they unlock.`)) return;
+      const { error } = await sb.rpc('reset_member_pin', { p_email: m.email });
+      if (error) return toast(error.message, 4000);
+      pins.set(m.email, { has_pin: false }); closeSheet(); toast('PIN cleared');
     };
     const d = $('#mDel', s); if (d) d.onclick = async () => {
       if (!confirm(`Remove ${m.name || m.email}? They won't be able to open the app.`)) return;
