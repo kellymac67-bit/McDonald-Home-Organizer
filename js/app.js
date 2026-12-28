@@ -2,7 +2,7 @@
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2';
 import { SUPABASE_URL, SUPABASE_KEY, PUBLIC_URL } from './config.js';
 
-const VERSION = '2.28.0';
+const VERSION = '2.28.1';
 const recoveryLink = /type=recovery/.test(location.hash);
 const configured = /^https:\/\//.test(SUPABASE_URL) && SUPABASE_KEY && !SUPABASE_KEY.startsWith('PASTE');
 const sb = configured ? createClient(SUPABASE_URL, SUPABASE_KEY, {
@@ -2988,12 +2988,12 @@ async function viewBox(code) {
     ${labelCard('box', b)}
     <details class="card" id="hist"><summary class="lab" style="cursor:pointer">Move history</summary><div class="log small muted">Loading…</div></details>
     <div class="small muted center">Added ${fmtDate(b.created_at)}${b.created_by ? ' by ' + esc(memberName(b.created_by)) : ''} · updated ${fmtDate(b.updated_at)}</div>
-    ${dead ? '' : '<button class="btn" id="killBox">Mark as destroyed…</button>'}
+    ${dead || !S.me.is_admin ? '' : '<button class="btn" id="killBox">Mark as destroyed…</button>'}
     <button class="btn danger" id="delBox">Delete this box</button>`;
   if (dead) view().insertAdjacentHTML('afterbegin', `<div class="card" style="border-color:var(--bad);background:var(--bad-soft)"><h2 style="color:var(--bad)">Destroyed</h2>
     <div>Marked destroyed on <b>${fmtDate(b.destroyed_at)}</b>${b.destroyed_by ? ` by ${esc(memberName(b.destroyed_by))}` : ''}.${b.location_id ? ` It was stored at ${esc(whereText(b))}.` : ''}</div>
     <div class="small muted">It's kept here for the record but no longer shows on shelves, in search or in labels.</div>
-    <button class="btn sm" id="unkill" style="align-self:flex-start">Undo — not destroyed</button></div>`);
+    ${S.me.is_admin ? '<button class="btn sm" id="unkill" style="align-self:flex-start">Undo — not destroyed</button>' : ''}</div>`);
 
   const save = async patch => { const row = await run(sb.from('boxes').update(patch).eq('id', b.id).select().single()); putLocal('boxes', row); return row; };
   $('#title').onchange = async e => { await save({ title: e.target.value.trim() }); toast('Saved'); };
