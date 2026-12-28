@@ -301,3 +301,6 @@ a.chip{text-decoration:none;color:inherit}
 .tour-hs .hs-label small{display:block;opacity:.75;font-weight:400;margin-top:3px}
 .tour-hs.t-shutoff{background:#d9480f}.tour-hs.t-exit{background:#2b8a3e}.tour-hs.t-hazard{background:#c92a2a}
 .tour-hs.t-safety{background:#1971c2}.tour-hs.t-pets{background:#9c36b5}.tour-hs.t-note{background:#495057}
+
+/* category chips on Search wrap onto extra lines so every category shows */
+#catRow,#subRow{flex-wrap:wrap;overflow:visible}
