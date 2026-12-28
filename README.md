@@ -56,7 +56,9 @@ Open the site → **First time here? Create your password** with your email → 
 - **Cameras:** tap one for its latest picture, *Take a new picture*, recent motion pictures and *Live in Ring*. Building pages show their own devices too.
 - **Door locks:** *Lock* works right away; *Unlock* asks to confirm, expires if the house doesn't act within 30 seconds, and sends a phone alert saying who did it. The **garage door** works the same way (*Open* / *Close*, both confirmed, phone alert each time). Only admins and people with *Can lock/unlock doors and open the garage* see the buttons.
 - **Home devices (admin, under More):** link each Home Assistant area to a building or room, hide clutter, rename devices, and set how often each camera takes a picture.
-- **Backup:** More → Download everything (spreadsheet).
+- **Box list:** with no search typed, the Organizer lists boxes by type — grouped by category in category order (Decorations › Christmas, Easter…, then Parts…), box numbers in order within each group. Typed searches still list the best matches first.
+- **Destroyed boxes:** on a box → *Mark as destroyed…* → pick the date (defaults to today). The box keeps its photos, contents and history, and the date and who marked it are saved; it drops off shelves, search, counts and labels. Organizer → *Destroyed boxes* lists them newest first; open one to *Undo*. Needs `supabase/023_destroyed_boxes.sql` (remove with `023_destroyed_boxes_undo.sql`).
+- **Backup:** More → Download everything (spreadsheet). Destroyed boxes are included, with a *Destroyed on* column.
 
 ## Notes
 - Supabase's built-in email sender is limited to a few emails per hour. If confirmation or reset emails stop arriving, wait an hour, or add a custom SMTP sender under Authentication → Emails → SMTP settings.
@@ -68,7 +70,7 @@ Open the site → **First time here? Create your password** with your email → 
 |---|---|
 | `index.html`, `app.css`, `js/app.js` | The app |
 | `js/config.js` | Supabase address and key |
-| `supabase/001_setup.sql` … `022_unlock_pin.sql` | Database setup — run all, in order, in Supabase (`015_watt_check_undo.sql`, `017_automations_undo.sql`, `019_house_tour_undo.sql` and `020_emergency_undo.sql` remove those features) |
+| `supabase/001_setup.sql` … `023_destroyed_boxes.sql` | Database setup — run all, in order, in Supabase (`015_watt_check_undo.sql`, `017_automations_undo.sql`, `019_house_tour_undo.sql`, `020_emergency_undo.sql` and `023_destroyed_boxes_undo.sql` remove those features) |
 | `emergency.html`, `supabase/functions/emergency/` | Emergency page for fire / EMS (opened at /e) and its Edge Function |
 | `vendor/qrcode.mjs` | QR code maker for the emergency sign (qrcode-generator, MIT licence) |
 | `vendor/pannellum.*` | 360° photo viewer used by the house tour (Pannellum 2.5.6, MIT licence) |

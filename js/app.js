@@ -2,7 +2,7 @@
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2';
 import { SUPABASE_URL, SUPABASE_KEY, PUBLIC_URL } from './config.js';
 
-const VERSION = '2.27.0';
+const VERSION = '2.28.0';
 const recoveryLink = /type=recovery/.test(location.hash);
 const configured = /^https:\/\//.test(SUPABASE_URL) && SUPABASE_KEY && !SUPABASE_KEY.startsWith('PASTE');
 const sb = configured ? createClient(SUPABASE_URL, SUPABASE_KEY, {
@@ -57,7 +57,8 @@ function reindex() {
   S.locations.forEach(l => { ix.loc.set(l.id, l); ix.locByCode.set(l.code, l); });
   S.locations.forEach(l => { const k = l.parent_id || ''; if (!ix.kids.has(k)) ix.kids.set(k, []); ix.kids.get(k).push(l); });
   for (const arr of ix.kids.values()) arr.sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }));
-  S.boxes.forEach(b => { ix.box.set(b.id, b); ix.boxByCode.set(b.code, b); });
+  S.boxes = (S.allBoxes || []).filter(b => !b.destroyed_at);
+  (S.allBoxes || []).forEach(b => { ix.box.set(b.id, b); ix.boxByCode.set(b.code, b); });
   S.items.forEach(i => { if (!ix.itemsByBox.has(i.box_id)) ix.itemsByBox.set(i.box_id, []); ix.itemsByBox.get(i.box_id).push(i); });
   S.photos.forEach(p => {
     const m = p.box_id ? ix.photosByBox : ix.photosByLoc; const k = p.box_id || p.location_id;
@@ -69,17 +70,18 @@ async function loadAll() {
     fetchAll('members'), fetchAll('categories'), fetchAll('locations'),
     fetchAll('boxes'), fetchAll('items'), fetchAll('photos'),
   ]);
-  Object.assign(S, { members, categories, locations, boxes, items, photos, loadedAt: Date.now() });
+  Object.assign(S, { members, categories, locations, allBoxes: boxes, items, photos, loadedAt: Date.now() });
   try { await Promise.all([loadDevices(), loadPrefs()]); } catch {}
   S.me = members.find(m => m.email === S.email) || null;
   reindex();
 }
 function putLocal(table, row) {
+  if (table === 'boxes') table = 'allBoxes';
   const arr = S[table]; const i = arr.findIndex(r => r.id === row.id);
   if (i >= 0) arr[i] = row; else arr.push(row);
   reindex();
 }
-function dropLocal(table, id) { S[table] = S[table].filter(r => r.id !== id); reindex(); }
+function dropLocal(table, id) { if (table === 'boxes') table = 'allBoxes'; S[table] = S[table].filter(r => r.id !== id); reindex(); }
 
 function locTrail(id) {
   const out = []; const seen = new Set(); let cur = ix.loc.get(id);
@@ -170,7 +172,7 @@ const view = () => $('#view');
 const routes = [
   [/^\/$/, viewHomeDash], [/^\/organizer$/, viewOrganizer], [/^\/lights$/, viewLights], [/^\/cameras$/, viewCameras],
   [/^\/edit-home$/, viewEditHome], [/^\/weather$/, viewWeather], [/^\/scene\/([^/]+)$/, viewSceneEditor], [/^\/home$/, () => go('/', true)],
-  [/^\/b\/([^/]+)$/, viewBox], [/^\/loc\/([^/]+)$/, viewLoc],
+  [/^\/b\/([^/]+)$/, viewBox], [/^\/destroyed$/, viewDestroyed], [/^\/loc\/([^/]+)$/, viewLoc],
   [/^\/places$/, viewPlaces], [/^\/scan$/, viewScan], [/^\/new$/, viewNewBox], [/^\/new-place$/, viewNewLoc],
   [/^\/devices$/, viewDeviceAdmin],
   [/^\/automations$/, viewAutomations], [/^\/automation\/new$/, viewAutoIdeas], [/^\/automation\/([^/]+)\/edit$/, viewAutoEdit], [/^\/automation\/([^/]+)$/, viewAutomation],
@@ -217,6 +219,13 @@ function highlight(text, toks) {
   let h = esc(text);
   for (const t of toks) { if (!t) continue; h = h.replace(new RegExp(esc(t).replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'gi'), m => `<mark>${m}</mark>`); }
   return h;
+}
+// Category order for "by type": main categories in their order, each followed by its sub-categories
+function catRank(b) {
+  const c = ix.cat.get(b.category_id); if (!c) return 1e9;
+  const tops = topCats(); const top = c.parent_id ? ix.cat.get(c.parent_id) : c;
+  const ti = Math.max(0, tops.indexOf(top)); const si = c.parent_id ? subCats(top).indexOf(c) + 1 : 0;
+  return ti * 1000 + si;
 }
 function boxRow(b, hits = [], toks = []) {
   const c = ix.cat.get(b.category_id); const n = (ix.itemsByBox.get(b.id) || []).length;
@@ -2901,7 +2910,7 @@ function results() {
   let boxes = S.boxes.filter(b => S.sub ? b.category_id === S.sub : !S.cat || inCat(b, S.cat));
   let out;
   if (!toks.length) {
-    out = [...boxes].sort((a, b) => (b.updated_at || '').localeCompare(a.updated_at || '')).map(b => ({ b, hits: [] }));
+    out = [...boxes].sort((a, b) => catRank(a) - catRank(b) || a.code.localeCompare(b.code, undefined, { numeric: true })).map(b => ({ b, hits: [] }));
   } else {
     out = [];
     for (const b of boxes) {
@@ -2923,9 +2932,27 @@ function results() {
       <a class="btn primary" href="/new-place">Add a place</a><a class="btn" href="/new">Add a box</a></div>`;
     return;
   }
-  el.innerHTML = `<div class="small muted" style="padding:0 2px 6px">${toks.length ? `${plural(out.length, 'box')} found` : `${plural(S.boxes.length, 'box')} · ${total.toLocaleString()} items · most recently updated first`}</div>
-    <div class="card" style="padding:4px 14px"><div class="list">${out.slice(0, 300).map(r => boxRow(r.b, r.hits, toks)).join('') || '<p class="muted">Nothing matches that search.</p>'}</div></div>`;
+  const nDestroyed = S.allBoxes.length - S.boxes.length;
+  const destroyedLink = nDestroyed && !toks.length ? `<a class="small" style="padding:0 2px" href="/destroyed">Destroyed boxes (${nDestroyed}) ›</a>` : '';
+  if (toks.length) {
+    el.innerHTML = `<div class="small muted" style="padding:0 2px 6px">${plural(out.length, 'box')} found</div>
+      <div class="card" style="padding:4px 14px"><div class="list">${out.slice(0, 300).map(r => boxRow(r.b, r.hits, toks)).join('') || '<p class="muted">Nothing matches that search.</p>'}</div></div>`;
+  } else {
+    const groups = []; for (const r of out) { const c = ix.cat.get(r.b.category_id); const g = groups[groups.length - 1]; if (g && g.c === c) g.rows.push(r); else groups.push({ c, rows: [r] }); }
+    el.innerHTML = `<div class="small muted" style="padding:0 2px 6px">${plural(boxes.length, 'box')} · ${total.toLocaleString()} items · by type</div>
+      ${groups.map(g => `<div class="card" style="padding:10px 14px 4px;margin-bottom:12px"><h2><span class="row" style="gap:8px"><span class="dot" style="background:${esc(g.c?.color || '#999')}"></span>${esc(g.c ? catPath(g.c) : 'No category')}</span><span class="count">${g.rows.length}</span></h2>
+        <div class="list">${g.rows.map(r => boxRow(r.b)).join('')}</div></div>`).join('') || '<div class="card muted">No boxes in this category yet.</div>'}
+      ${destroyedLink}`;
+  }
   hydrate(el);
+}
+
+function viewDestroyed() {
+  header('Destroyed boxes', { backBtn: true }); tabs('org');
+  const dead = S.allBoxes.filter(b => b.destroyed_at).sort((a, b) => b.destroyed_at.localeCompare(a.destroyed_at));
+  view().innerHTML = `<div class="small muted" style="padding:0 2px">${plural(dead.length, 'box')} marked destroyed, newest first. Open one to see what was in it, or to undo.</div>
+    <div class="card" style="padding:4px 14px"><div class="list">${dead.map(b => `<div><div class="small" style="padding-top:8px;color:var(--bad);font-weight:700">Destroyed ${fmtDate(b.destroyed_at)}${b.destroyed_by ? ` · ${esc(memberName(b.destroyed_by))}` : ''}</div>${boxRow(b)}</div>`).join('') || '<p class="muted">No destroyed boxes.</p>'}</div></div>`;
+  hydrate(view());
 }
 
 // ---------- BOX ----------
@@ -2943,6 +2970,7 @@ async function viewBox(code) {
     return;
   }
   header(b.code, { backBtn: true });
+  const dead = !!b.destroyed_at;
   const c = ix.cat.get(b.category_id);
   const items = (ix.itemsByBox.get(b.id) || []).slice().sort((x, y) => x.name.localeCompare(y.name));
   const photos = ix.photosByBox.get(b.id) || [];
@@ -2960,7 +2988,12 @@ async function viewBox(code) {
     ${labelCard('box', b)}
     <details class="card" id="hist"><summary class="lab" style="cursor:pointer">Move history</summary><div class="log small muted">Loading…</div></details>
     <div class="small muted center">Added ${fmtDate(b.created_at)}${b.created_by ? ' by ' + esc(memberName(b.created_by)) : ''} · updated ${fmtDate(b.updated_at)}</div>
+    ${dead ? '' : '<button class="btn" id="killBox">Mark as destroyed…</button>'}
     <button class="btn danger" id="delBox">Delete this box</button>`;
+  if (dead) view().insertAdjacentHTML('afterbegin', `<div class="card" style="border-color:var(--bad);background:var(--bad-soft)"><h2 style="color:var(--bad)">Destroyed</h2>
+    <div>Marked destroyed on <b>${fmtDate(b.destroyed_at)}</b>${b.destroyed_by ? ` by ${esc(memberName(b.destroyed_by))}` : ''}.${b.location_id ? ` It was stored at ${esc(whereText(b))}.` : ''}</div>
+    <div class="small muted">It's kept here for the record but no longer shows on shelves, in search or in labels.</div>
+    <button class="btn sm" id="unkill" style="align-self:flex-start">Undo — not destroyed</button></div>`);
 
   const save = async patch => { const row = await run(sb.from('boxes').update(patch).eq('id', b.id).select().single()); putLocal('boxes', row); return row; };
   $('#title').onchange = async e => { await save({ title: e.target.value.trim() }); toast('Saved'); };
@@ -2998,6 +3031,20 @@ async function viewBox(code) {
     const rows = await run(sb.from('moves').select('*').eq('box_id', b.id).order('moved_at', { ascending: false }).limit(30));
     $('#hist .log').innerHTML = rows.map(m => `<div>${fmtDate(m.moved_at)} — ${m.to_location ? esc(locText(m.to_location) || 'a deleted place') + (m.to_level ? ` · Level ${m.to_level}` : '') : 'location cleared'}${m.moved_by ? ` <span class="muted">(${esc(memberName(m.moved_by))})</span>` : ''}</div>`).join('') || '<div>No moves recorded.</div>';
   };
+  const kb = $('#killBox'); if (kb) kb.onclick = () => {
+    const today = new Date(); const ymd = `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, '0')}-${String(today.getDate()).padStart(2, '0')}`;
+    const s = sheet(`<h3>Mark ${esc(b.code)} as destroyed</h3>
+      <p class="small muted" style="margin:0">The box stays on record with its photos and contents, and the date is kept. It no longer shows on its shelf, in search or in labels.</p>
+      <label class="f">Date destroyed<input type="date" id="kDate" value="${ymd}" max="${ymd}"></label>
+      <button class="btn danger" id="kGo">Mark as destroyed</button><button class="btn" id="kNo">Cancel</button>`);
+    $('#kNo', s).onclick = closeSheet;
+    $('#kGo', s).onclick = async () => {
+      const d = $('#kDate', s).value; if (!d) return toast('Pick the date');
+      await save({ destroyed_at: new Date(`${d}T12:00:00`).toISOString(), destroyed_by: S.email });
+      closeSheet(); toast(`${b.code} marked destroyed`); rerender();
+    };
+  };
+  const ub = $('#unkill'); if (ub) ub.onclick = async () => { if (!confirm(`Put ${b.code} back as a normal box?`)) return; await save({ destroyed_at: null, destroyed_by: null }); toast(`${b.code} restored`); rerender(); };
   $('#delBox').onclick = async () => {
     if (!confirm(`Delete box ${b.code} with its ${plural(items.length, 'item')} and ${plural(photos.length, 'photo')}? This can't be undone.`)) return;
     const paths = photos.flatMap(p => [p.path, p.thumb_path]);
@@ -3021,7 +3068,7 @@ function editItem(it, b, rerender) {
     <label class="f">Item<input id="eName" value="${esc(it.name)}"></label>
     <label class="f">Quantity<input id="eQty" type="number" min="0" inputmode="numeric" value="${it.qty}"></label>
     <label class="f">Notes<input id="eNotes" value="${esc(it.notes)}" placeholder="Size, color, condition…"></label>
-    <label class="f">In box<select id="eBox">${S.boxes.slice().sort((x, y) => x.code.localeCompare(y.code, undefined, { numeric: true })).map(x => `<option value="${x.id}" ${x.id === b.id ? 'selected' : ''}>${esc(x.code)} — ${esc(x.title)}</option>`).join('')}</select></label>
+    <label class="f">In box<select id="eBox">${[...S.boxes, ...(b.destroyed_at ? [b] : [])].sort((x, y) => x.code.localeCompare(y.code, undefined, { numeric: true })).map(x => `<option value="${x.id}" ${x.id === b.id ? 'selected' : ''}>${esc(x.code)} — ${esc(x.title)}</option>`).join('')}</select></label>
     <div class="row"><button class="btn primary grow" id="eSave">Save</button><button class="btn danger" id="eDel">Remove</button></div>`);
   $('#eSave', s).onclick = async () => {
     const patch = { name: $('#eName', s).value.trim() || it.name, qty: Math.max(0, parseInt($('#eQty', s).value) || 0), notes: $('#eNotes', s).value.trim(), box_id: $('#eBox', s).value };
@@ -3185,7 +3232,7 @@ async function viewLoc(code) {
 async function nextCode(prefix) {
   const { data, error } = await sb.rpc('next_code', { p: prefix });
   if (!error && data) return data;
-  const nums = [...S.boxes, ...S.locations].map(x => x.code.match(new RegExp(`^${prefix}-(\\d+)$`))).filter(Boolean).map(m => +m[1]);
+  const nums = [...S.allBoxes, ...S.locations].map(x => x.code.match(new RegExp(`^${prefix}-(\\d+)$`))).filter(Boolean).map(m => +m[1]);
   return `${prefix}-${String((nums.length ? Math.max(...nums) : 0) + 1).padStart(2, '0')}`;
 }
 function viewNewBox(params) {
@@ -3758,10 +3805,10 @@ function viewMore() {
     <p class="small muted center">McDonald Home ${VERSION}</p>`;
   $('#exp').onclick = e => {
     e.preventDefault();
-    const rows = [['Box', 'Box name', 'Category', 'Place', 'Item', 'Qty', 'Item notes', 'Box notes', 'Link']];
-    for (const b of [...S.boxes].sort((a, b) => a.code.localeCompare(b.code, undefined, { numeric: true }))) {
+    const rows = [['Box', 'Box name', 'Category', 'Place', 'Item', 'Qty', 'Item notes', 'Box notes', 'Destroyed on', 'Link']];
+    for (const b of [...S.allBoxes].sort((a, b) => catRank(a) - catRank(b) || a.code.localeCompare(b.code, undefined, { numeric: true }))) {
       const its = ix.itemsByBox.get(b.id) || [{ name: '', qty: '', notes: '' }];
-      for (const i of its) rows.push([b.code, b.title, catPath(ix.cat.get(b.category_id)), whereText(b), i.name, i.qty, i.notes, b.notes, boxLink(b.code)]);
+      for (const i of its) rows.push([b.code, b.title, catPath(ix.cat.get(b.category_id)), whereText(b), i.name, i.qty, i.notes, b.notes, b.destroyed_at ? fmtDate(b.destroyed_at) : '', boxLink(b.code)]);
     }
     downloadCsv(`home-organizer-${new Date().toISOString().slice(0, 10)}.csv`, rows);
   };
