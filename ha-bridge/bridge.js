@@ -7,9 +7,9 @@ import fs from 'node:fs';
 import net from 'node:net';
 import WebSocket from 'ws';
 import { createClient } from '@supabase/supabase-js';
-import { buildAutomation, autoId } from './automations.js';
+import { buildAutomation, autoId, usedEntities, troubleOf } from './automations.js';
 
-const VERSION = '1.2.4';
+const VERSION = '1.2.5';
 const opts = JSON.parse(fs.readFileSync(process.env.OPTIONS_FILE || '/data/options.json', 'utf8'));
 // The add-on's Home Assistant token: in the environment, or (under s6-overlay) in its container-environment file
 const readFile = f => { try { return fs.readFileSync(f, 'utf8').trim(); } catch { return ''; } };
@@ -133,6 +133,7 @@ const pickAttrs = s => Object.fromEntries(KEEP_ATTRS.filter(k => s.attributes[k]
 let hasPlatform = null, hasClimate = null;
 async function buildCatalog() {
   if (hasPlatform === null) hasPlatform = !(await sb.from('ha_devices').select('platform').limit(1)).error;
+  const used = await automationDevices();
   const [areas, devices, entities, states] = await Promise.all([
     haCall({ type: 'config/area_registry/list' }),
     haCall({ type: 'config/device_registry/list' }),
@@ -210,8 +211,9 @@ async function buildCatalog() {
       state: s.state, attributes: pickAttrs(s), last_changed: s.last_changed,
     });
     defaults.set(e.entity_id, {
-      // switches on camera devices (motion detection, privacy…) start hidden; so do things that are offline
-      enabled: s.state !== 'unavailable' && !(kind === 'switch' && cameraDevs.has(e.device_id)),
+      // switches on camera devices (motion detection, privacy…) start hidden; so do things that are offline —
+      // unless an automation uses them (a leak sensor that is offline for a moment must not come back hidden)
+      enabled: (s.state !== 'unavailable' || !!used?.has(e.entity_id)) && !(kind === 'switch' && cameraDevs.has(e.device_id)),
       snapshot_minutes: kind === 'camera' && !batteryDevs.has(e.device_id) ? 15 : 0,
     });
     if (e.device_id) {
@@ -245,10 +247,14 @@ async function buildCatalog() {
   }
   const fresh = [...rows.values()].filter(r => !existing.has(r.entity_id)).map(r => ({ ...r, ...defaults.get(r.entity_id) }));
   const known = [...rows.values()].filter(r => existing.has(r.entity_id));
-  const gone = [...existing].filter(id => !rows.has(id) && !MONNIT_ID.test(id));   // Monnit sensors are managed below
+  const missing = [...existing].filter(id => !rows.has(id) && !MONNIT_ID.test(id));   // Monnit sensors are managed below
+  // Something an automation uses stays in the list as "unavailable", so its name, room and Show in the app survive
+  // (for example while Zigbee is turned off). If the automations couldn't be read, nothing is removed this time.
+  const kept = missing.filter(id => !used || used.has(id)), gone = missing.filter(id => used && !used.has(id));
   for (let i = 0; i < fresh.length; i += 200) ok(await sb.from('ha_devices').insert(fresh.slice(i, i + 200)), 'Adding devices');
   for (let i = 0; i < known.length; i += 200) ok(await sb.from('ha_devices').upsert(known.slice(i, i + 200), { onConflict: 'entity_id' }), 'Updating devices');
   for (let i = 0; i < gone.length; i += 100) ok(await sb.from('ha_devices').delete().in('entity_id', gone.slice(i, i + 100)), 'Removing devices');
+  if (kept.length) ok(await sb.from('ha_devices').update({ state: 'unavailable' }).in('entity_id', kept), 'Marking missing devices');
 
   catalog = rows; deviceOf = dOf; camerasOf = cOf; motionOf = mOf;
   camEvents = new Map([...rows.values()].filter(r => r.kind === 'camera').map(r => [r.entity_id, evOf.get(dOf.get(r.entity_id)) || []]));
@@ -281,7 +287,7 @@ async function buildCatalog() {
   }
   const n = k => [...rows.values()].filter(r => r.kind === k).length;
   log(`Device list: ${rows.size} items (${n('camera')} cameras, ${n('switch') + n('light')} switches/lights, ` +
-      `${n('sensor') + n('binary_sensor')} sensors${n('climate') ? `, ${n('climate')} thermostat` : ''}). Added ${fresh.length}, removed ${gone.length}.`);
+      `${n('sensor') + n('binary_sensor')} sensors${n('climate') ? `, ${n('climate')} thermostat` : ''}). Added ${fresh.length}, removed ${gone.length}${kept.length ? `, missing ${kept.length} (kept)` : ''}.`);
 }
 
 let hasAlerts = true;
@@ -1435,6 +1441,46 @@ function autoCtx() {
     generator: (gen.find(r => /_status$/.test(r.entity_id)) || gen.find(r => /status/.test(r.entity_id)))?.entity_id || null,
   };
 }
+// Entities used by the app's automations; null = couldn't be read
+async function automationDevices() {
+  const r = await sb.from('ha_automations').select('triggers, conditions, actions');
+  if (!r.error) return usedEntities(r.data);
+  return missingTable(r.error) ? new Set() : null;
+}
+// An automation that can't run (its sensor is gone or hidden for 5 minutes, or a leak sensor is offline for 30)
+// → one phone alert, and another when it works again. Quiet while the master switch is off or paused.
+let autoOn = false;
+const autoTold = new Map();      // automation id → { kind, since, told }
+async function automationHealth() {
+  if (!haReady || !catalog.size || !autoHash) return;
+  if (!autoOn) { autoTold.clear(); return; }
+  const ctx = autoCtx(), now = Date.now(), live = new Set();
+  const send = async (a, title, message) => {   // true once at least one phone got it (otherwise it's tried again)
+    let sent = false;
+    for (const t of notifyTargets())
+      await haCall({ type: 'call_service', domain: 'notify', service: t, service_data: { title, message,
+        data: { tag: `mh_autohealth_${a.id}`, priority: 'high', ttl: 0, channel: 'Home alerts', clickAction: `${APP_URL}/automations`, url: `${APP_URL}/automations` } } })
+        .then(() => { sent = true; }, e => log(`Automation alert to ${t}:`, e.message));
+    return sent;
+  };
+  for (const a of autoList) {
+    if (!a.enabled) continue;
+    live.add(a.id);
+    const bad = troubleOf(a, ctx), was = autoTold.get(a.id);
+    if (!bad) {
+      autoTold.delete(a.id);
+      if (was?.told) { log(`Automation working again: ${a.name}`); await send(a, '✅ Automation working again', `"${a.name}" can run again.`); }
+      continue;
+    }
+    const t = was?.kind === bad.kind ? was : { kind: bad.kind, since: now, told: was?.told || false };
+    autoTold.set(a.id, t);
+    if (!t.told && now - t.since >= bad.wait * 60e3) {
+      log(`Automation can't run: ${a.name} — ${bad.text}`);
+      t.told = await send(a, "⚠️ An automation isn't working", `"${a.name}": ${bad.text}`);
+    }
+  }
+  for (const id of [...autoTold.keys()]) if (!live.has(id)) autoTold.delete(id);
+}
 async function syncAutomations() {
   let list = [], master = { enabled: false };
   const [a, m] = await Promise.all([sb.from('ha_automations').select('*').order('created_at'), sb.from('ha_automation_master').select('*').eq('id', 1).maybeSingle()]);
@@ -1447,6 +1493,7 @@ async function syncAutomations() {
   autoList = list;
   if (!haReady || !catalog.size) return;   // the device list isn't loaded yet — don't take anything out by mistake
   const on = !!master.enabled && !(master.paused_until && Date.parse(master.paused_until) > Date.now());
+  autoOn = on;
   const ctx = autoCtx();
   const hash = JSON.stringify([on, list.map(x => [x.id, x.name, x.enabled, x.triggers, x.conditions, x.actions, x.cooldown_min]),
     [...ctx.catalog.keys()].sort(), [...camEvents], ctx.presence.map(p => p.entity_id), ctx.calendars, ctx.phones, ctx.speakers, ctx.tts, [...scenes.keys()], notifyTargets()]);
@@ -1590,6 +1637,7 @@ every(30e3, loadRoutines);
 setTimeout(() => loadRoutines().catch(e => log('Routines:', e.message)), 8000);
 every(30e3, syncHeat);
 every(15e3, syncAutomations);
+every(60e3, automationHealth);
 every(10e3, emergencyAlerts);
 every(10e3, pinAlerts);
 setTimeout(() => syncAutomations().catch(e => log('Automations:', e.message)), 12000);

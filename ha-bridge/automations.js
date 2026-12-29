@@ -250,3 +250,23 @@ export function buildAutomation(a, ctx) {
       triggers, conditions, actions },
   };
 }
+
+// Every Home Assistant entity the automations mention (triggers, conditions and steps)
+export function usedEntities(list) {
+  const out = new Set();
+  const walk = v => {
+    if (typeof v === 'string') { if (/^[a-z_]+\.[a-z0-9_]+$/.test(v)) out.add(v); }
+    else if (v && typeof v === 'object') Object.values(v).forEach(walk);
+  };
+  for (const a of list || []) walk([a.triggers, a.conditions, a.actions]);
+  return out;
+}
+
+// Why an automation can't start, or null. wait = minutes it must last before anyone is told.
+export function troubleOf(a, ctx) {
+  const b = buildAutomation(a, ctx);
+  if (!b.ready || b.problems.some(p => p.startsWith('"When"')))
+    return { kind: 'missing', wait: 5, text: 'a device it needs is missing or hidden. Check More → Home devices & cameras (Include hidden devices).' };
+  const off = (a.triggers || []).map(t => ctx.catalog.get(t.entity)).find(r => r?.device_class === 'moisture' && r.state === 'unavailable');
+  return off ? { kind: 'offline', wait: 30, text: `${off.name} is offline, so it can't warn you about water. Check its battery.` } : null;
+}

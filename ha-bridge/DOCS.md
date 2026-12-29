@@ -15,6 +15,8 @@ Connects Home Assistant to the McDonald Home Organizer app **without opening any
 ## Automations (1.1.0)
 Automations made in the app (More → Automations) are saved into Home Assistant as **Automation: …** and run on the Pi without the internet. The bridge also reports to the app which phones can get alerts, the people and car (for arrive/leave), calendars, and which cameras have motion or a doorbell. While the app's master switch is off or paused, the bridge removes them all from Home Assistant. Automations never unlock or open by themselves — an *ask* step sends a phone alert whose button expires. Needs `supabase/017_automations.sql`.
 
+From 1.2.5, a device used by an automation is no longer hidden or dropped from the app when it goes offline or its integration is turned off. If an automation can't run because a device is missing or hidden for 5 minutes, or its leak sensor is offline for 30 minutes, the phones in `alert_notify` get an alert, and another when it works again.
+
 ## Options
 | Option | Meaning |
 |---|---|
