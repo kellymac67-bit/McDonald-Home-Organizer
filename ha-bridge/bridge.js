@@ -9,7 +9,7 @@ import WebSocket from 'ws';
 import { createClient } from '@supabase/supabase-js';
 import { buildAutomation, autoId, usedEntities, troubleOf } from './automations.js';
 
-const VERSION = '1.2.5';
+const VERSION = '1.2.6';
 const opts = JSON.parse(fs.readFileSync(process.env.OPTIONS_FILE || '/data/options.json', 'utf8'));
 // The add-on's Home Assistant token: in the environment, or (under s6-overlay) in its container-environment file
 const readFile = f => { try { return fs.readFileSync(f, 'utf8').trim(); } catch { return ''; } };
@@ -1612,6 +1612,31 @@ async function pinAlerts() {
   }
 }
 
+// ---------------------------------------------------------------- Tools on loan (024_tool_loans.sql)
+// One phone alert when borrowed tools are past due (9 am to 8 pm), again every 7 days while they're still out. Quiet if 024 isn't installed.
+async function toolAlerts() {
+  if (!haReady) return;
+  const local = o => new Intl.DateTimeFormat('en-CA', { timeZone: 'America/Los_Angeles', ...o }).format(new Date());
+  const hour = Number(local({ hour: '2-digit', hourCycle: 'h23' })), today = local({ year: 'numeric', month: '2-digit', day: '2-digit' });
+  if (hour < 9 || hour >= 20) return;
+  const { data, error } = await sb.from('tool_loans').select('id, borrower, due_on, overdue_notified_on, tools(name, code)').is('returned_at', null).lt('due_on', today).order('due_on').limit(100);
+  if (error) { if (!/does not exist|schema cache/i.test(error.message)) log('Tool alerts:', error.message); return; }
+  const days = d => Math.round((Date.parse(today) - Date.parse(d)) / 864e5);
+  const list = (data || []).filter(l => l.tools && (!l.overdue_notified_on || days(l.overdue_notified_on) >= 7));
+  if (!list.length) return;
+  const line = l => `${l.borrower} has ${l.tools.name}, ${days(l.due_on)} day${days(l.due_on) === 1 ? '' : 's'} overdue`;
+  const path = list.length === 1 ? `/t/${list[0].tools.code}` : '/tools';
+  let sent = 0;
+  for (const t of notifyTargets()) {
+    await haCall({ type: 'call_service', domain: 'notify', service: t, service_data: { title: list.length === 1 ? '🔧 Tool overdue' : `🔧 ${list.length} tools overdue`,
+      message: list.map(line).join('\n'), data: { tag: 'mh_tools_overdue', channel: 'Home alerts', clickAction: `${APP_URL}${path}`, url: `${APP_URL}${path}` } } })
+      .then(() => { sent++; }, e => log(`Tool alert to ${t}:`, e.message));
+  }
+  if (!sent) return;
+  ok(await sb.rpc('tool_loans_alerted', { loan_ids: list.map(l => l.id), sent_on: today }), 'Marking tool alert sent');
+  log(`Overdue tool alert sent: ${list.length}`);
+}
+
 const every = (ms, fn) => setInterval(() => fn().catch(e => log(e.message)), ms);
 
 // ---------------------------------------------------------------- Start
@@ -1640,6 +1665,8 @@ every(15e3, syncAutomations);
 every(60e3, automationHealth);
 every(10e3, emergencyAlerts);
 every(10e3, pinAlerts);
+every(10 * 60e3, toolAlerts);
+setTimeout(() => toolAlerts().catch(e => log('Tool alerts:', e.message)), 30e3);
 setTimeout(() => syncAutomations().catch(e => log('Automations:', e.message)), 12000);
 setTimeout(() => syncHeat().catch(e => log('Heat control:', e.message)), 10000);
 if (useMonnit) { monnitRound().catch(e => log('Monnit:', e.message)); every(5 * 60e3, monnitRound); }

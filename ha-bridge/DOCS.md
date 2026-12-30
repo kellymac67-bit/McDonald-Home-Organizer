@@ -87,3 +87,7 @@ While a check runs the bridge asks Sense for a fresh reading every 2 seconds and
 The room **⏲ Timer** also has **On & off at… (one time)**: pick a turn-on and a turn-off time (e.g. Tree House on 6:00 PM,
 off 10:30 PM). The bridge turns them on at the first time, off at the second, then forgets the timer.
 Repeating on/off times belong on scenes (scene editor → *Turn on automatically* / *Turn off automatically*).
+
+### Overdue tools (1.2.6+, run supabase/024_tool_loans.sql once)
+When a borrowed tool is past its due date, the bridge sends one phone alert to the `alert_notify` phones between 9 am and 8 pm,
+and again every 7 days until it is returned. Changing the due date in the app starts it over.

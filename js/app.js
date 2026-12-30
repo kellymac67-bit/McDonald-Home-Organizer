@@ -2,7 +2,7 @@
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2';
 import { SUPABASE_URL, SUPABASE_KEY, PUBLIC_URL } from './config.js';
 
-const VERSION = '2.28.1';
+const VERSION = '2.29.0';
 const recoveryLink = /type=recovery/.test(location.hash);
 const configured = /^https:\/\//.test(SUPABASE_URL) && SUPABASE_KEY && !SUPABASE_KEY.startsWith('PASTE');
 const sb = configured ? createClient(SUPABASE_URL, SUPABASE_KEY, {
@@ -12,11 +12,11 @@ const sb = configured ? createClient(SUPABASE_URL, SUPABASE_KEY, {
 // ---------- state ----------
 const S = {
   email: '', me: null,
-  members: [], categories: [], locations: [], boxes: [], items: [], photos: [], devices: [], bridge: null, areaLinks: [], scenes: [], prefsRaw: {},
+  members: [], categories: [], locations: [], boxes: [], items: [], photos: [], tools: [], tool_loans: [], toolsErr: '', devices: [], bridge: null, areaLinks: [], scenes: [], prefsRaw: {},
   loadedAt: 0, q: '', cat: '', sub: '', cleanup: null, urls: new Map(),
 };
 const ix = { catKids: new Map(), cat: new Map(), loc: new Map(), box: new Map(), boxByCode: new Map(), locByCode: new Map(),
-  itemsByBox: new Map(), photosByBox: new Map(), photosByLoc: new Map(), kids: new Map() };
+  itemsByBox: new Map(), photosByBox: new Map(), photosByLoc: new Map(), kids: new Map(), tool: new Map(), toolByCode: new Map(), loansByTool: new Map() };
 
 // ---------- helpers ----------
 const $ = (sel, root = document) => root.querySelector(sel);
@@ -60,6 +60,9 @@ function reindex() {
   S.boxes = (S.allBoxes || []).filter(b => !b.destroyed_at);
   (S.allBoxes || []).forEach(b => { ix.box.set(b.id, b); ix.boxByCode.set(b.code, b); });
   S.items.forEach(i => { if (!ix.itemsByBox.has(i.box_id)) ix.itemsByBox.set(i.box_id, []); ix.itemsByBox.get(i.box_id).push(i); });
+  S.tools.forEach(t => { ix.tool.set(t.id, t); ix.toolByCode.set(t.code, t); });
+  S.tool_loans.forEach(l => { if (!ix.loansByTool.has(l.tool_id)) ix.loansByTool.set(l.tool_id, []); ix.loansByTool.get(l.tool_id).push(l); });
+  for (const arr of ix.loansByTool.values()) arr.sort((a, b) => b.lent_on.localeCompare(a.lent_on) || b.created_at.localeCompare(a.created_at));
   S.photos.forEach(p => {
     const m = p.box_id ? ix.photosByBox : ix.photosByLoc; const k = p.box_id || p.location_id;
     if (!m.has(k)) m.set(k, []); m.get(k).push(p);
@@ -71,7 +74,7 @@ async function loadAll() {
     fetchAll('boxes'), fetchAll('items'), fetchAll('photos'),
   ]);
   Object.assign(S, { members, categories, locations, allBoxes: boxes, items, photos, loadedAt: Date.now() });
-  try { await Promise.all([loadDevices(), loadPrefs()]); } catch {}
+  try { await Promise.all([loadDevices(), loadPrefs(), loadTools()]); } catch {}
   S.me = members.find(m => m.email === S.email) || null;
   reindex();
 }
@@ -172,7 +175,7 @@ const view = () => $('#view');
 const routes = [
   [/^\/$/, viewHomeDash], [/^\/organizer$/, viewOrganizer], [/^\/lights$/, viewLights], [/^\/cameras$/, viewCameras],
   [/^\/edit-home$/, viewEditHome], [/^\/weather$/, viewWeather], [/^\/scene\/([^/]+)$/, viewSceneEditor], [/^\/home$/, () => go('/', true)],
-  [/^\/b\/([^/]+)$/, viewBox], [/^\/destroyed$/, viewDestroyed], [/^\/loc\/([^/]+)$/, viewLoc],
+  [/^\/b\/([^/]+)$/, viewBox], [/^\/destroyed$/, viewDestroyed], [/^\/tools$/, viewTools], [/^\/t\/([^/]+)$/, viewTool], [/^\/loc\/([^/]+)$/, viewLoc],
   [/^\/places$/, viewPlaces], [/^\/scan$/, viewScan], [/^\/new$/, viewNewBox], [/^\/new-place$/, viewNewLoc],
   [/^\/devices$/, viewDeviceAdmin],
   [/^\/automations$/, viewAutomations], [/^\/automation\/new$/, viewAutoIdeas], [/^\/automation\/([^/]+)\/edit$/, viewAutoEdit], [/^\/automation\/([^/]+)$/, viewAutomation],
@@ -258,7 +261,7 @@ function askLevel(l, current = null) {
   });
 }
 function labelCard(kind, rec) {
-  const link = kind === 'box' ? boxLink(rec.code) : locLink(rec.code);
+  const link = (kind === 'tool' ? toolLink : kind === 'box' ? boxLink : locLink)(rec.code);
   return `<div class="card"><h2>QR label <span class="pill">${rec.labeled ? '✓ Printed' : 'Not printed yet'}</span></h2>
     <div class="linkbox">${esc(link)}</div>
     <div class="small muted">In P-touch Editor: Insert → QR Code, paste this link. Put <b>${esc(rec.code)}</b> in large text beside it.</div>
@@ -819,9 +822,9 @@ async function unlockWithPin(d, action) {
     return waitCommand(data.id, action);
   }
 }
-function openImage(path, caption) {
+function openImage(path, caption, bucket = 'cams') {
   const v = document.createElement('div'); v.className = 'viewer'; v.id = 'viewer';
-  v.innerHTML = `<div class="bar"><button class="btn sm" data-x>Close</button><span style="color:#fff;align-self:center">${esc(caption || '')}</span><span></span></div><img data-bucket="cams" data-path="${esc(path)}" alt="">`;
+  v.innerHTML = `<div class="bar"><button class="btn sm" data-x>Close</button><span style="color:#fff;align-self:center">${esc(caption || '')}</span><span></span></div><img data-bucket="${bucket}" data-path="${esc(path)}" alt="">`;
   $('[data-x]', v).onclick = () => v.remove();
   document.body.appendChild(v); hydrate(v);
 }
@@ -1104,7 +1107,7 @@ function groupByPlace(list) {
 }
 
 // ---- each person's Home settings ----
-const SECTIONS = [['doors', 'Doors'], ['scenes', 'Scenes'], ['glance', 'At a glance & weather'], ['cameras', 'Cameras'], ['boxes', 'Recent boxes']];
+const SECTIONS = [['doors', 'Doors'], ['scenes', 'Scenes'], ['glance', 'At a glance & weather'], ['cameras', 'Cameras'], ['tools', 'Tools on loan'], ['boxes', 'Recent boxes']];
 const GLANCE_MAX = 8;
 const weatherDevices = () => shownDevices().filter(d => d.platform === 'ambient_station' && ['sensor', 'binary_sensor'].includes(d.kind));
 // the station's outside air temperature — never an "Inside temp" / indoor / feels-like / dew point reading
@@ -2035,6 +2038,7 @@ function doorTile(d) {
 }
 function homeAlerts() {
   const out = [];
+  for (const l of openLoans().filter(isOverdue)) { const t = ix.tool.get(l.tool_id); out.push({ text: `${l.borrower} still has ${t.name}`, sub: dueText(l), btn: `<a class="btn sm" href="/t/${esc(t.code)}">Open</a>` }); }
   if (S.bridge && !bridgeOnline()) out.push({ text: `House offline — last heard ${relTime(S.bridge.last_seen)}` });
   for (const d of shownDevices()) {
     if (d.kind === 'lock' && d.state === 'jammed') out.push({ text: `${devName(d)} is jammed`, sub: 'Check the lock' });   // unlocked/open doors show in the Doors section
@@ -2073,6 +2077,9 @@ function viewHomeDash() {
       } else if (s.key === 'cameras' && canCams()) {
         const list = p.cameras.map(id => S.devices.find(d => d.entity_id === id)).filter(d => d && d.enabled);
         if (list.length) parts.push(`<section class="hsec"><div class="row" style="justify-content:space-between"><div class="lab">Cameras</div><a class="small" href="/cameras">All cameras ›</a></div><div class="cams">${list.map(camTile).join('')}</div></section>`);
+      } else if (s.key === 'tools') {
+        const ls = openLoans();
+        if (ls.length) parts.push(`<section class="hsec"><div class="row" style="justify-content:space-between"><div class="lab">Tools on loan</div><a class="small" href="/tools">All tools ›</a></div><div class="card" style="padding:4px 14px"><div class="list">${ls.slice(0, 4).map(l => toolRow(ix.tool.get(l.tool_id))).join('')}</div>${ls.length > 4 ? `<a class="small" style="padding-bottom:8px" href="/tools">+${ls.length - 4} more ›</a>` : ''}</div></section>`);
       } else if (s.key === 'boxes') {
         const bs = [...S.boxes].sort((a, b) => (b.updated_at || '').localeCompare(a.updated_at || '')).slice(0, 4);
         parts.push(`<section class="hsec"><div class="row" style="justify-content:space-between"><div class="lab">Recent boxes</div><a class="small" href="/organizer">Organizer ›</a></div><div class="card" style="padding:4px 14px"><div class="list">${bs.map(b => boxRow(b)).join('') || '<p class="muted small">No boxes yet.</p>'}</div></div></section>`);
@@ -2883,9 +2890,10 @@ function viewAutoEdit(id, params) {
 // ---------- ORGANIZER (search) ----------
 function viewOrganizer() {
   header('Organizer'); tabs('org');
-  view().innerHTML = `<div class="search"><input type="search" id="q" placeholder="Search boxes and items…" value="${esc(S.q)}" autocomplete="off" enterkeyhint="search">
+  view().innerHTML = `<div class="search"><input type="search" id="q" placeholder="Search boxes, items and tools…" value="${esc(S.q)}" autocomplete="off" enterkeyhint="search">
     <div class="chips" id="catRow"></div><div class="chips" id="subRow"></div></div>
     <div class="qa"><a class="qbtn primary" href="/scan">${ICON.scan}Scan label</a><a class="qbtn" href="/new">${ICON.add}New box</a><a class="qbtn" href="/labels"><svg viewBox="0 0 24 24"><path d="M6 9V3h12v6M6 18H4v-7h16v7h-2M7 14h10v7H7z"/></svg>Labels</a></div>
+    <a class="wbtn" id="toolsLink" href="/tools"><span style="font-size:24px" aria-hidden="true">🔧</span><span class="grow"><b>Tools</b><br><span class="small">${S.toolsErr ? 'lend and track tools' : toolsSummary()}</span></span><span aria-hidden="true">›</span></a>
     <section class="hsec" id="blds"><div class="row" style="justify-content:space-between"><div class="lab">Buildings</div><a class="small" href="/places">All places ›</a></div>
       <div class="grid2">${buildings().map(l => { const sm = placeSummary(l); return `<a class="bld" href="/loc/${esc(l.code)}"><span class="nm">${esc(l.name)}</span><span class="small muted">${esc(sm.text || ' ')}</span><span class="count" style="align-self:flex-start">${plural(sm.boxes, 'box')}</span></a>`; }).join('')}</div></section>
     <div id="results"></div>`;
@@ -2906,7 +2914,8 @@ function viewOrganizer() {
 }
 function results() {
   const toks = norm(S.q).split(/\s+/).filter(Boolean);
-  const bl = $('#blds'); if (bl) bl.hidden = !!(toks.length || S.cat);
+  for (const id of ['#blds', '#toolsLink']) { const bl = $(id); if (bl) bl.hidden = !!(toks.length || S.cat); }
+  const tl = toks.length && !S.cat ? toolMatches(toks) : [];
   let boxes = S.boxes.filter(b => S.sub ? b.category_id === S.sub : !S.cat || inCat(b, S.cat));
   let out;
   if (!toks.length) {
@@ -2927,7 +2936,7 @@ function results() {
   }
   const total = S.items.reduce((s, i) => s + (i.qty || 0), 0);
   const el = $('#results');
-  if (!S.boxes.length) {
+  if (!S.boxes.length && !tl.length) {
     el.innerHTML = `<div class="card center"><h2 style="justify-content:center">Welcome!</h2><p class="muted" style="margin:0">Start by adding the places you store things (garage shelf, attic…), then add boxes.</p>
       <a class="btn primary" href="/new-place">Add a place</a><a class="btn" href="/new">Add a box</a></div>`;
     return;
@@ -2935,7 +2944,7 @@ function results() {
   const nDestroyed = S.allBoxes.length - S.boxes.length;
   const destroyedLink = nDestroyed && !toks.length ? `<a class="small" style="padding:0 2px" href="/destroyed">Destroyed boxes (${nDestroyed}) ›</a>` : '';
   if (toks.length) {
-    el.innerHTML = `<div class="small muted" style="padding:0 2px 6px">${plural(out.length, 'box')} found</div>
+    el.innerHTML = `${tl.length ? `<div class="card" style="padding:10px 14px 4px;margin-bottom:12px"><h2>Tools <span class="count">${tl.length}</span></h2><div class="list">${tl.slice(0, 50).map(t => toolRow(t, toks)).join('')}</div></div>` : ''}<div class="small muted" style="padding:0 2px 6px">${plural(out.length, 'box')} found</div>
       <div class="card" style="padding:4px 14px"><div class="list">${out.slice(0, 300).map(r => boxRow(r.b, r.hits, toks)).join('') || '<p class="muted">Nothing matches that search.</p>'}</div></div>`;
   } else {
     const groups = []; for (const r of out) { const c = ix.cat.get(r.b.category_id); const g = groups[groups.length - 1]; if (g && g.c === c) g.rows.push(r); else groups.push({ c, rows: [r] }); }
@@ -3228,6 +3237,225 @@ async function viewLoc(code) {
   hydrate(view());
 }
 
+// ---------- TOOLS: checkout for borrowed tools (needs supabase/024_tool_loans.sql) ----------
+const toolLink = code => `${base()}/t/${code}`;
+const ymd = (d = new Date()) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+const dayOf = s => new Date(`${s}T12:00:00`);
+const addDays = (s, n) => { const d = dayOf(s); d.setDate(d.getDate() + n); return ymd(d); };
+const daysPast = s => Math.round((dayOf(ymd()) - dayOf(s)) / 864e5);
+async function loadTools() {
+  const [t, l] = await Promise.all([sb.from('tools').select('*').order('name').limit(1000), sb.from('tool_loans').select('*').order('created_at', { ascending: false }).limit(1000)]);
+  const e = t.error || l.error;
+  S.toolsErr = e ? (/schema cache|does not exist/i.test(e.message) ? 'setup' : e.message) : '';
+  if (!e) { S.tools = t.data; S.tool_loans = l.data; }
+}
+const toolLoans = t => ix.loansByTool.get(t.id) || [];
+const openLoan = t => toolLoans(t).find(l => !l.returned_at);
+const openLoans = () => S.tool_loans.filter(l => !l.returned_at && ix.tool.has(l.tool_id))
+  .sort((a, b) => (a.due_on || '9999').localeCompare(b.due_on || '9999') || a.lent_on.localeCompare(b.lent_on));
+const isOverdue = l => !l.returned_at && !!l.due_on && daysPast(l.due_on) > 0;
+function dueText(l) {
+  if (!l.due_on) return 'no due date';
+  const n = daysPast(l.due_on);
+  return n > 0 ? `${plural(n, 'day')} overdue` : n === 0 ? 'due today' : n === -1 ? 'due tomorrow' : `due ${fmtDate(dayOf(l.due_on))}`;
+}
+function toolHome(t) {
+  if (t.box_id && ix.box.get(t.box_id)) { const b = ix.box.get(t.box_id); return `Box ${b.code}${b.title ? ` (${b.title})` : ''}${b.location_id ? ` · ${whereText(b)}` : ''}`; }
+  return whereText(t);
+}
+function toolsSummary() {
+  const out = openLoans(), late = out.filter(isOverdue).length;
+  return `${out.length ? `${out.length} on loan` : 'none on loan'}${late ? ` · <b style="color:var(--bad)">${late} overdue</b>` : ''}`;
+}
+function toolRow(t, toks = []) {
+  const l = openLoan(t);
+  return `<a class="boxrow" href="/t/${esc(t.code)}">${t.thumb_path ? `<img class="thumb" data-path="${esc(t.thumb_path)}" alt="">` : '<div class="thumb">🔧</div>'}
+    <div style="min-width:0"><div class="t">${highlight(t.name, toks)}</div>
+    ${l ? `<div class="s" style="color:var(--fg)">👤 <b>${highlight(l.borrower, toks)}</b> · <span ${isOverdue(l) ? 'style="color:var(--bad);font-weight:700"' : ''}>${esc(dueText(l))}</span></div>` : ''}
+    <div class="s"><span class="code" style="font-size:12px">${highlight(t.code, toks)}</span> · ${toolHome(t) ? '📍 ' + esc(toolHome(t)) : 'No place set'}</div></div></a>`;
+}
+function toolMatches(toks) {
+  return S.tools.filter(t => { const l = openLoan(t); const hay = norm([t.code, t.name, t.notes, toolHome(t), l?.borrower].join(' ')); return toks.every(k => hay.includes(k)); });
+}
+function toolsNotReady() {
+  if (!S.toolsErr) return false;
+  view().innerHTML = S.toolsErr === 'setup'
+    ? '<div class="card"><h2>One setup step left</h2><p class="small" style="margin:0">Run <b>supabase/024_tool_loans.sql</b> in the Supabase SQL Editor, then tap Check again.</p><button class="btn primary" id="tRetry">Check again</button></div>'
+    : `<div class="card">Couldn't load your tools: ${esc(S.toolsErr)}<button class="btn" id="tRetry">Try again</button></div>`;
+  $('#tRetry').onclick = async () => { await loadTools(); reindex(); render(); };
+  return true;
+}
+// one photo for a tool or a loan (kept in the private photos bucket)
+async function uploadToolPhoto(file) {
+  const [full, thumb] = await Promise.all([shrink(file, 1600, 0.82), shrink(file, 420, 0.72)]);
+  const id = crypto.randomUUID(), photo_path = `tools/${id}.jpg`, thumb_path = `tools/${id}_t.jpg`;
+  await run(sb.storage.from('photos').upload(photo_path, full, { contentType: 'image/jpeg' }));
+  await run(sb.storage.from('photos').upload(thumb_path, thumb, { contentType: 'image/jpeg' }));
+  return { photo_path, thumb_path };
+}
+const dropToolPhotos = rows => { const p = rows.flatMap(r => [r.photo_path, r.thumb_path]).filter(Boolean); return p.length ? sb.storage.from('photos').remove(p) : null; };
+// Runs a button's work once, with the button off meanwhile (no double checkouts on a slow connection)
+async function busyBtn(btn, fn) {
+  if (btn.disabled) return; btn.disabled = true;
+  try { await fn(); } catch (e) { console.error(e); toast(/tool_loans_one_open/.test(e.message) ? 'That tool is already checked out — tap Refresh data under More' : e.message || 'Something went wrong', 4500); }
+  finally { btn.disabled = false; }
+}
+function wirePhotoPick(s) {
+  const i = $('#tPhoto', s); i.onchange = () => { $('#tPhotoT', s).textContent = i.files[0] ? '✓ Photo ready — tap to change' : '📷 Add a photo (optional)'; };
+}
+const photoPick = label => `<label class="btn" style="cursor:pointer"><span id="tPhotoT">📷 ${label}</span><input type="file" id="tPhoto" accept="image/*" hidden></label>`;
+
+let toolQ = '';
+function viewTools() {
+  header('Tools', { backBtn: true }); tabs('org');
+  if (toolsNotReady()) return;
+  const out = openLoans();
+  view().innerHTML = `<div class="qa"><a class="qbtn primary" href="/scan">${ICON.scan}Scan tool</a><button class="qbtn" id="tNew">${ICON.add}Add tool</button><button class="qbtn" id="tCsv"><svg viewBox="0 0 24 24"><path d="M12 4v11M7 11l5 5 5-5M5 20h14"/></svg>Download list</button></div>
+    <div class="card" style="padding:10px 14px 4px"><h2>On loan <span class="count">${out.length}</span></h2><div class="list">${out.map(l => toolRow(ix.tool.get(l.tool_id))).join('') || '<p class="muted small">Nothing is out right now.</p>'}</div></div>
+    ${S.tools.length ? `<input type="search" id="tq" placeholder="Search tools…" value="${esc(toolQ)}" autocomplete="off">` : ''}
+    <div class="card" style="padding:10px 14px 4px"><h2>All tools <span class="count" id="tn"></span></h2><div class="list" id="tl"></div></div>`;
+  const draw = () => {
+    const toks = norm(toolQ).split(/\s+/).filter(Boolean), list = toolMatches(toks).sort((a, b) => a.name.localeCompare(b.name));
+    $('#tn').textContent = list.length;
+    $('#tl').innerHTML = list.map(t => toolRow(t, toks)).join('') || `<p class="muted small">${S.tools.length ? 'Nothing matches that search.' : 'No tools yet. Tap Add tool for the ones you lend out.'}</p>`;
+    hydrate($('#tl'));
+  };
+  const q = $('#tq'); if (q) q.oninput = () => { toolQ = q.value; draw(); }; else toolQ = '';
+  $('#tNew').onclick = () => toolSheet();
+  $('#tCsv').onclick = toolsCsv;
+  draw(); hydrate(view());
+}
+function toolsCsv() {
+  const rows = [['Tool', 'Name', 'Belongs at', 'Tool notes', 'Borrower', 'Phone', 'Lent on', 'Due', 'Returned', 'Note going out', 'Note coming back']];
+  for (const t of [...S.tools].sort((a, b) => a.name.localeCompare(b.name))) for (const l of toolLoans(t).length ? toolLoans(t) : [{}])
+    rows.push([t.code, t.name, toolHome(t), t.notes, l.borrower, l.phone, l.lent_on, l.due_on, l.returned_at ? ymd(new Date(l.returned_at)) : l.id ? 'STILL OUT' : '', l.note, l.return_note]);
+  downloadCsv(`tools-${ymd()}.csv`, rows);
+}
+function nextToolCode() {
+  const n = Math.max(0, ...S.tools.map(t => +(t.code.match(/^TOOL-(\d+)$/)?.[1] || 0))) + 1;
+  return `TOOL-${String(n).padStart(2, '0')}`;
+}
+// add or edit a tool
+function toolSheet(t = null, code = '') {
+  const s = sheet(`<h3>${t ? 'Edit tool' : 'Add a tool'}</h3>
+    <label class="f">Name<input id="tName" value="${esc(t?.name || '')}" placeholder="e.g. Stihl chainsaw" autocomplete="off"></label>
+    <label class="f">Where it belongs<select id="tHome"><option value="">Not set</option><optgroup label="Places">${locOptions(t?.location_id || '').replace(/value="/g, 'value="loc:')}</optgroup>
+      <optgroup label="Boxes">${[...S.boxes].sort((a, b) => a.code.localeCompare(b.code, undefined, { numeric: true })).map(b => `<option value="box:${b.id}" ${t?.box_id === b.id ? 'selected' : ''}>${esc(b.code)} — ${esc(b.title)}</option>`).join('')}</optgroup></select></label>
+    <div id="tLvl"></div>
+    <label class="f">Notes<input id="tNotes" value="${esc(t?.notes || '')}" placeholder="Serial number, what goes with it…"></label>
+    ${photoPick(t?.photo_path ? 'Change the photo' : 'Add a photo (optional)')}
+    <button class="btn primary" id="tSave">${t ? 'Save' : 'Add tool'}</button>`);
+  let lvl = t?.level || null;
+  const homeLoc = () => { const v = $('#tHome', s).value; return v.startsWith('loc:') ? ix.loc.get(v.slice(4)) : null; };
+  const drawLvl = () => {
+    const l = homeLoc(), n = levelsOf(l); if (n <= 1) lvl = null;
+    $('#tLvl', s).innerHTML = n > 1 ? `<div class="lab" style="margin-bottom:6px">Level (1 = bottom)</div>${levelButtons(n, lvl)}` : '';
+    $$('[data-lvl]', s).forEach(b => b.onclick = () => { lvl = +b.dataset.lvl; drawLvl(); });
+  };
+  $('#tHome', s).onchange = () => { lvl = null; drawLvl(); }; drawLvl(); wirePhotoPick(s);
+  $('#tSave', s).onclick = e => busyBtn(e.currentTarget, async () => {
+    const name = $('#tName', s).value.trim(); if (!name) return toast('Give the tool a name');
+    const v = $('#tHome', s).value, f = $('#tPhoto', s).files[0];
+    const row = { name, notes: $('#tNotes', s).value.trim(), location_id: v.startsWith('loc:') ? v.slice(4) : null, box_id: v.startsWith('box:') ? v.slice(4) : null, level: lvl, ...(f ? await uploadToolPhoto(f) : {}) };
+    const saved = await run(t ? sb.from('tools').update(row).eq('id', t.id).select().single() : sb.from('tools').insert({ ...row, code: code || nextToolCode() }).select().single());
+    if (t && f) await dropToolPhotos([t]);
+    putLocal('tools', saved); closeSheet(); toast(t ? 'Saved' : `${saved.name} added`);
+    if (t) viewTool(saved.code); else go(`/t/${saved.code}`, !!code);
+  });
+}
+// check a tool out, or change a loan that's already out
+function loanSheet(t, l = null) {
+  const people = new Map(); for (const x of S.tool_loans) { const k = norm(x.borrower); if (!people.has(k) || (!people.get(k).phone && x.phone)) people.set(k, x); }
+  const names = [...people.values()].map(x => x.borrower).sort((a, b) => a.localeCompare(b));
+  const s = sheet(`<h3>${l ? `Change loan — ${esc(t.name)}` : `Check out ${esc(t.name)}`}</h3>
+    <label class="f">Who's borrowing it<input id="lWho" list="lPeople" value="${esc(l?.borrower || '')}" placeholder="Name" autocomplete="off"></label><datalist id="lPeople">${names.map(n => `<option value="${esc(n)}">`).join('')}</datalist>
+    ${'contacts' in navigator && 'ContactsManager' in window ? '<button class="btn sm" id="lPick" type="button">Pick from my contacts</button>' : ''}
+    <label class="f">Mobile number (for reminder texts, optional)<input id="lTel" type="tel" inputmode="tel" value="${esc(l?.phone || '')}" autocomplete="off"></label>
+    <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px"><label class="f">Lent on<input id="lOn" type="date" value="${l?.lent_on || ymd()}" max="${ymd()}"></label><label class="f">Due back<input id="lDue" type="date" value="${l ? l.due_on || '' : addDays(ymd(), 7)}"></label></div>
+    <div class="chips" style="flex-wrap:wrap">${[[3, '3 days'], [7, '1 week'], [14, '2 weeks'], [30, '30 days'], ['', 'No due date']].map(([n, x]) => `<button type="button" class="chip" data-due="${n}">${x}</button>`).join('')}</div>
+    <label class="f">Note<input id="lNote" value="${esc(l?.note || '')}" placeholder="Condition, what went with it…"></label>
+    ${photoPick(l?.photo_path ? 'Change the condition photo' : 'Add a condition photo (optional)')}
+    <button class="btn primary" id="lGo">${l ? 'Save' : 'Check out'}</button>`);
+  wirePhotoPick(s);
+  const who = $('#lWho', s), tel = $('#lTel', s);
+  who.onchange = () => { const p = people.get(norm(who.value.trim())); if (p?.phone && !tel.value) tel.value = p.phone; };
+  const pk = $('#lPick', s); if (pk) pk.onclick = async () => { try { const [c] = await navigator.contacts.select(['name', 'tel']); if (c) { who.value = c.name?.[0] || who.value; tel.value = c.tel?.[0] || ''; } } catch (e) { console.warn(e); } };
+  $$('[data-due]', s).forEach(b => b.onclick = () => { $('#lDue', s).value = b.dataset.due ? addDays(ymd(), +b.dataset.due) : ''; });
+  $('#lGo', s).onclick = e => busyBtn(e.currentTarget, async () => {
+    const borrower = who.value.trim(), lent_on = $('#lOn', s).value, due_on = $('#lDue', s).value || null, f = $('#tPhoto', s).files[0];
+    if (!borrower) return toast('Enter who is borrowing it');
+    if (!lent_on) return toast('Pick the date it went out');
+    if (due_on && due_on < lent_on) return toast('The due date is before the day it went out');
+    const row = { borrower, phone: tel.value.trim(), lent_on, due_on, note: $('#lNote', s).value.trim(), ...(f ? await uploadToolPhoto(f) : {}) };
+    if (l && l.due_on !== due_on) row.overdue_notified_on = null;   // new due date → fresh overdue alert
+    const saved = await run(l ? sb.from('tool_loans').update(row).eq('id', l.id).select().single() : sb.from('tool_loans').insert({ ...row, tool_id: t.id }).select().single());
+    if (l && f) await dropToolPhotos([l]);
+    putLocal('tool_loans', saved); closeSheet(); toast(l ? 'Saved' : `✓ ${t.name} → ${borrower}`); viewTool(t.code);
+  });
+}
+function returnSheet(t, l) {
+  const s = sheet(`<h3>${esc(t.name)} is back</h3><p class="small muted" style="margin:0">From ${esc(l.borrower)}, out since ${fmtDate(dayOf(l.lent_on))}.</p>
+    ${l.photo_path ? `<div class="lab">Condition when it left</div><img data-path="${esc(l.photo_path)}" alt="Condition when it left" style="border-radius:10px;max-height:34vh;object-fit:contain">` : ''}
+    ${toolHome(t) ? `<div class="where"><div class="grow"><div class="lab">Put it back at</div><b>📍 ${esc(toolHome(t))}</b></div></div>` : ''}
+    <label class="f">Note (optional)<input id="rNote" placeholder="Anything broken or missing?"></label>
+    <button class="btn primary" id="rGo">Returned</button><button class="btn" id="rNo">Cancel</button>`);
+  hydrate(s); $('#rNo', s).onclick = closeSheet;
+  $('#rGo', s).onclick = e => busyBtn(e.currentTarget, async () => {
+    const row = await run(sb.from('tool_loans').update({ returned_at: new Date().toISOString(), returned_by: S.email, return_note: $('#rNote', s).value.trim() }).eq('id', l.id).select().single());
+    putLocal('tool_loans', row); closeSheet(); toast(`✓ ${t.name} is back`); viewTool(t.code);
+  });
+}
+function reminderText(t, l) {
+  const me = (S.me.name || '').trim().split(/\s+/)[0], n = l.due_on ? daysPast(l.due_on) : null;
+  const due = n == null ? '' : n > 0 ? ` It was due back ${fmtDate(dayOf(l.due_on))}.` : n === 0 ? " It's due back today." : ` It's due back ${fmtDate(dayOf(l.due_on))}.`;
+  return `Hi ${l.borrower.split(/\s+/)[0]}, checking in on the ${t.name} you borrowed on ${fmtDate(dayOf(l.lent_on))}.${due} When could you bring it back? Thanks${me ? `, ${me}` : ''}`;
+}
+function viewTool(code) {
+  code = cleanCode(code); tabs('org');
+  const t = ix.toolByCode.get(code);
+  header(t ? t.name : code, { backBtn: true });
+  if (toolsNotReady()) return;
+  if (!t) {
+    view().innerHTML = `<div class="card center"><h2 style="justify-content:center">No tool ${esc(code)} yet</h2><p class="muted" style="margin:0">This label hasn't been set up.</p><button class="btn primary" id="tMk">Add tool ${esc(code)}</button></div>`;
+    $('#tMk').onclick = () => toolSheet(null, code); return;
+  }
+  const l = openLoan(t), past = toolLoans(t).filter(x => x.returned_at);
+  const num = (l?.phone || '').replace(/[^\d+]/g, '');
+  view().innerHTML = `${l ? `<div class="card" ${isOverdue(l) ? 'style="border-color:var(--bad);background:var(--bad-soft)"' : ''}><div class="lab">On loan to</div><div style="font-size:20px;font-weight:700">${esc(l.borrower)}</div>
+      <div><b ${isOverdue(l) ? 'style="color:var(--bad)"' : ''}>${esc(dueText(l).replace(/^./, c => c.toUpperCase()))}</b> <span class="muted">· out since ${fmtDate(dayOf(l.lent_on))}</span></div>
+      ${l.note ? `<div class="small">${esc(l.note)}</div>` : ''}
+      <button class="btn primary" id="tBack">Returned</button>
+      <div class="row">${num ? `<a class="btn sm" href="sms:${esc(num)}?&body=${encodeURIComponent(reminderText(t, l))}">💬 Text reminder</a><a class="btn sm" href="tel:${esc(num)}">📞 Call</a>` : ''}<button class="btn sm" id="tChg">${num ? 'Change' : 'Change or add a number'}</button>${l.photo_path ? '<button class="btn sm" id="tCond">Condition photo</button>' : ''}</div></div>`
+    : '<button class="btn primary" id="tOut">Check out</button>'}
+    ${t.photo_path ? `<button id="tPic" style="border:0;padding:0;background:none;cursor:pointer" aria-label="Open photo"><img data-path="${esc(t.photo_path)}" alt="${esc(t.name)}" style="border-radius:var(--r);width:100%;max-height:44vh;object-fit:cover"></button>` : ''}
+    <div class="card"><h2>Details <button class="btn sm" id="tEdit">Edit</button></h2><div><span class="lab">Belongs at</span><br>${toolHome(t) ? '📍 ' + esc(toolHome(t)) : '<span class="muted">Not set</span>'}</div>${t.notes ? `<div><span class="lab">Notes</span><br>${esc(t.notes)}</div>` : ''}</div>
+    <div class="card" style="padding:10px 14px 4px"><h2>Past loans <span class="count">${past.length}</span></h2><div class="list">${past.map(x => `<div class="locrow" data-loan="${x.id}" role="button" tabindex="0" style="cursor:pointer"><div><span class="nm">${esc(x.borrower)}</span><div class="small muted">${fmtDate(dayOf(x.lent_on))} – ${fmtDate(x.returned_at)}${x.return_note ? ` · ${esc(x.return_note)}` : ''}</div></div><span class="muted">›</span></div>`).join('') || '<p class="muted small">None yet.</p>'}</div></div>
+    ${labelCard('tool', t)}
+    <button class="btn danger" id="tDel">Delete this tool</button>`;
+  const on = (id, fn) => { const b = $(id); if (b) b.onclick = fn; };
+  on('#tOut', () => loanSheet(t)); on('#tBack', () => returnSheet(t, l)); on('#tChg', () => loanSheet(t, l)); on('#tEdit', () => toolSheet(t));
+  on('#tPic', () => openImage(t.photo_path, t.name, 'photos')); on('#tCond', () => openImage(l.photo_path, `Lent ${fmtDate(dayOf(l.lent_on))}`, 'photos'));
+  on('#toggleLabel', async () => { putLocal('tools', await run(sb.from('tools').update({ labeled: !t.labeled }).eq('id', t.id).select().single())); viewTool(code); });
+  wireCopy(view());
+  $$('[data-loan]').forEach(el => el.onclick = () => {
+    const x = S.tool_loans.find(r => r.id === el.dataset.loan);
+    const s = sheet(`<h3>${esc(x.borrower)}</h3><div class="small">Out ${fmtDate(dayOf(x.lent_on))}${x.lent_by ? ` (${esc(memberName(x.lent_by))})` : ''}, ${x.due_on ? `due ${fmtDate(dayOf(x.due_on))}` : 'no due date'}, back ${fmtDate(x.returned_at)}${x.returned_by ? ` (${esc(memberName(x.returned_by))})` : ''}</div>
+      ${x.note ? `<div><span class="lab">Going out</span><br>${esc(x.note)}</div>` : ''}${x.return_note ? `<div><span class="lab">Coming back</span><br>${esc(x.return_note)}</div>` : ''}
+      ${x.photo_path ? `<img data-path="${esc(x.photo_path)}" alt="Condition when it left" style="border-radius:10px;max-height:40vh;object-fit:contain">` : ''}
+      ${openLoan(t) ? '' : '<button class="btn" id="xUn">Not back after all — put it on loan again</button>'}<button class="btn danger" id="xDel">Delete this record</button>`);
+    hydrate(s);
+    const un = $('#xUn', s); if (un) un.onclick = e => busyBtn(e.currentTarget, async () => { putLocal('tool_loans', await run(sb.from('tool_loans').update({ returned_at: null, returned_by: null, return_note: '' }).eq('id', x.id).select().single())); closeSheet(); viewTool(code); });
+    $('#xDel', s).onclick = e => busyBtn(e.currentTarget, async () => { if (!confirm('Delete this loan record?')) return; await run(sb.from('tool_loans').delete().eq('id', x.id)); await dropToolPhotos([x]); dropLocal('tool_loans', x.id); closeSheet(); viewTool(code); });
+  });
+  on('#tDel', e => busyBtn(e.currentTarget, async () => {
+    if (!confirm(`Delete ${t.name}${toolLoans(t).length ? ' and its loan history' : ''}?${l ? ` It is still on loan to ${l.borrower}.` : ''} This can't be undone.`)) return;
+    const pics = [t, ...toolLoans(t)];
+    await run(sb.from('tools').delete().eq('id', t.id)); await dropToolPhotos(pics);
+    S.tool_loans = S.tool_loans.filter(x => x.tool_id !== t.id); dropLocal('tools', t.id); toast('Deleted'); go('/tools', true);
+  }));
+  hydrate(view());
+}
+
 // ---------- NEW BOX / NEW PLACE ----------
 async function nextCode(prefix) {
   const { data, error } = await sb.rpc('next_code', { p: prefix });
@@ -3350,10 +3578,11 @@ function viewNewLoc(params) {
 function parseScan(text) {
   text = String(text || '').trim();
   let m;
-  try { const u = new URL(text); m = u.pathname.match(/\/(b|loc)\/([A-Za-z0-9-]+)/); if (m) return { type: m[1] === 'b' ? 'box' : 'loc', code: cleanCode(m[2]) }; } catch {}
+  try { const u = new URL(text); m = u.pathname.match(/\/(b|loc|t)\/([A-Za-z0-9-]+)/); if (m) return { type: { b: 'box', loc: 'loc', t: 'tool' }[m[1]], code: cleanCode(m[2]) }; } catch {}
   const code = cleanCode(text);
   if (ix.boxByCode.has(code)) return { type: 'box', code };
   if (ix.locByCode.has(code)) return { type: 'loc', code };
+  if (ix.toolByCode.has(code)) return { type: 'tool', code };
   return code ? { type: 'unknown', code } : null;
 }
 function viewScan(params) {
@@ -3363,7 +3592,7 @@ function viewScan(params) {
   let lvl = parseInt(params.get('level')) || null;
   header(to ? 'Scan boxes onto shelf' : forBox ? `Scan a shelf for ${forBox.code}` : 'Scan a label', { backBtn: !!(to || forBox) });
   const banner = () => to ? `Putting boxes on <b>${esc(locText(to.id))}</b>. ${levelsOf(to) > 1 ? 'Tap the level, then scan each box.' : 'Scan each box label; they move here one after another.'}`
-    : forBox ? `Scan the shelf where <b>${esc(forBox.code)}</b> is going.` : 'Point at a box or shelf label.';
+    : forBox ? `Scan the shelf where <b>${esc(forBox.code)}</b> is going.` : 'Point at a box, shelf or tool label.';
   const drawLvls = () => {
     const w = $('#scanLvls'); if (!w) return;
     if (!to || levelsOf(to) <= 1) { w.innerHTML = ''; return; }
@@ -3375,7 +3604,7 @@ function viewScan(params) {
     <div id="camErr" class="card" hidden></div>
     <form class="row" id="manual"><input class="grow" id="mCode" placeholder="Or type a code, e.g. XMAS-07" autocapitalize="characters"><button class="btn">Go</button></form>
     ${to ? '<div class="card log" id="log"><div class="lab">Moved here</div></div><a class="btn primary" id="done" href="/loc/' + esc(to.code) + '">Done</a>' : ''}
-    <p class="small muted">Your phone's own camera app works too — scanning a label opens that box or shelf right here.</p>`;
+    <p class="small muted">Your phone's own camera app works too — scanning a label opens that box, shelf or tool right here.</p>`;
   let last = '', lastAt = 0, stream = null, timer = null, busy = false;
   const logLine = html => { const lg = $('#log'); if (lg) lg.insertAdjacentHTML('beforeend', `<div>${html}</div>`); };
   const handle = async text => {
@@ -3384,6 +3613,7 @@ function viewScan(params) {
     last = key; lastAt = Date.now(); busy = true;
     try {
       navigator.vibrate?.(60);
+      if (r.type === 'tool') { if (to || forBox) toast("That's a tool label"); else go(`/t/${r.code}`); return; }
       if (to) {
         if (r.type === 'loc') { const nt = ix.locByCode.get(r.code); if (!nt) { toast(`No shelf ${r.code} yet`); return; } to = nt; lvl = null; history.replaceState(history.state, '', `/scan?to=${to.code}`); $('#banner').innerHTML = banner(); drawLvls(); const d = $('#done'); if (d) d.href = `/loc/${to.code}`; toast(`Now filling ${to.name}`); return; }
         const b = ix.boxByCode.get(r.code);
@@ -3775,10 +4005,11 @@ async function viewEmergency() {
 // ---------- MORE / LABELS / CATEGORIES / FAMILY ----------
 function viewMore() {
   header('More'); tabs('more');
-  const unl = S.boxes.filter(b => !b.labeled).length + S.locations.filter(l => l.kind === 'shelf' && !l.labeled).length;
+  const unl = S.boxes.filter(b => !b.labeled).length + S.locations.filter(l => l.kind === 'shelf' && !l.labeled).length + S.tools.filter(t => !t.labeled).length;
   view().innerHTML = `<div class="card"><div class="lab">Signed in</div><div><b>${esc(S.me.name || S.me.email)}</b> <span class="muted small">${esc(S.me.email)}</span></div></div>
     <div class="card" style="padding:4px 14px"><div class="list">
       <a class="locrow" href="/labels"><span class="nm">Labels to print</span><span class="count">${unl}</span></a>
+      <a class="locrow" href="/tools"><span class="nm">🔧 Tools &amp; loans</span><span class="muted">${S.toolsErr ? 'set up' : toolsSummary()} ›</span></a>
       <a class="locrow" href="/categories"><span class="nm">Categories</span><span class="count">${S.categories.length}</span></a>
       ${canUnlock() ? '<a class="locrow" href="#" id="myPin"><span class="nm">🔑 My unlock PIN</span><span class="muted" id="myPinSt">set or change ›</span></a>' : ''}
       <a class="locrow" href="/family"><span class="nm">Family members</span><span class="count">${S.members.length}</span></a>
@@ -3811,6 +4042,7 @@ function viewMore() {
       for (const i of its) rows.push([b.code, b.title, catPath(ix.cat.get(b.category_id)), whereText(b), i.name, i.qty, i.notes, b.notes, b.destroyed_at ? fmtDate(b.destroyed_at) : '', boxLink(b.code)]);
     }
     downloadCsv(`home-organizer-${new Date().toISOString().slice(0, 10)}.csv`, rows);
+    if (S.tools.length) setTimeout(toolsCsv, 800);
   };
   $('#refresh').onclick = async () => { await loadAll(); toast('Up to date'); viewMore(); };
   const mp = $('#myPin');
@@ -3835,30 +4067,33 @@ function viewLabels(params) {
   const all = params.get('all') === '1';
   const boxes = S.boxes.filter(b => all || !b.labeled).sort((a, b) => a.code.localeCompare(b.code, undefined, { numeric: true }));
   const locs = S.locations.filter(l => l.kind === 'shelf' && (all || !l.labeled)).sort((a, b) => a.code.localeCompare(b.code, undefined, { numeric: true }));
-  const row = (kind, r) => `<div class="locrow" style="grid-template-columns:1fr auto"><div style="min-width:0"><span class="code">${esc(r.code)}</span> ${esc(kind === 'box' ? r.title : locText(r.id))}${r.labeled ? ' <span class="pill">✓ printed</span>' : ''}<div class="small muted" style="word-break:break-all">${esc(kind === 'box' ? boxLink(r.code) : locLink(r.code))}</div></div>
-    <div class="row" style="flex-wrap:nowrap"><button class="btn sm" data-copy="${esc(kind === 'box' ? boxLink(r.code) : locLink(r.code))}">Copy</button><button class="btn sm" data-done="${kind}:${r.id}">${r.labeled ? 'Undo' : 'Printed'}</button></div></div>`;
+  const tools = S.tools.filter(t => all || !t.labeled).sort((a, b) => a.code.localeCompare(b.code, undefined, { numeric: true }));
+  const linkOf = (kind, r) => (kind === 'tool' ? toolLink : kind === 'box' ? boxLink : locLink)(r.code);
+  const row = (kind, r) => `<div class="locrow" style="grid-template-columns:1fr auto"><div style="min-width:0"><span class="code">${esc(r.code)}</span> ${esc(kind === 'tool' ? r.name : kind === 'box' ? r.title : locText(r.id))}${r.labeled ? ' <span class="pill">✓ printed</span>' : ''}<div class="small muted" style="word-break:break-all">${esc(linkOf(kind, r))}</div></div>
+    <div class="row" style="flex-wrap:nowrap"><button class="btn sm" data-copy="${esc(linkOf(kind, r))}">Copy</button><button class="btn sm" data-done="${kind}:${r.id}">${r.labeled ? 'Undo' : 'Printed'}</button></div></div>`;
   view().innerHTML = `<div class="card"><h2>Printing on the P-touch</h2>
       <p class="small" style="margin:0"><b>One label:</b> Copy the link, then in P-touch Editor choose Insert → QR Code and paste it. Add the code (like XMAS-07) in big text next to it.<br>
       <b>A batch:</b> Download the file below, then in P-touch Editor use <i>File → Database → Connect</i>, pick the file, and link the QR code to the <i>Link</i> column and the text to the <i>Code</i> column. Print all records at once.</p>
-      <button class="btn primary" id="csv">Download label file (${boxes.length + locs.length})</button>
+      <button class="btn primary" id="csv">Download label file (${boxes.length + locs.length + tools.length})</button>
       <a class="small" href="/labels${all ? '' : '?all=1'}">${all ? 'Show only labels not yet printed' : 'Show all labels, including printed'}</a></div>
     <div class="card" style="padding:10px 14px 4px"><h2>Boxes <span class="count">${boxes.length}</span></h2><div class="list">${boxes.map(b => row('box', b)).join('') || '<p class="muted small">All box labels printed.</p>'}</div></div>
     <div class="card" style="padding:10px 14px 4px"><h2>Shelves <span class="count">${locs.length}</span></h2><div class="list">${locs.map(l => row('loc', l)).join('') || '<p class="muted small">All shelf labels printed.</p>'}</div></div>
-    ${boxes.length + locs.length && !all ? '<button class="btn" id="allDone">Mark all of these as printed</button>' : ''}`;
+    ${S.tools.length ? `<div class="card" style="padding:10px 14px 4px"><h2>Tools <span class="count">${tools.length}</span></h2><div class="list">${tools.map(t => row('tool', t)).join('') || '<p class="muted small">All tool labels printed.</p>'}</div></div>` : ''}
+    ${boxes.length + locs.length + tools.length && !all ? '<button class="btn" id="allDone">Mark all of these as printed</button>' : ''}`;
   wireCopy(view());
   $('#csv').onclick = () => downloadCsv('ptouch-labels.csv', [['Code', 'Name', 'Link'],
-    ...boxes.map(b => [b.code, b.title, boxLink(b.code)]), ...locs.map(l => [l.code, locText(l.id), locLink(l.code)])]);
+    ...boxes.map(b => [b.code, b.title, boxLink(b.code)]), ...locs.map(l => [l.code, locText(l.id), locLink(l.code)]), ...tools.map(t => [t.code, t.name, toolLink(t.code)])]);
   const mark = async (kind, id, val) => {
-    const t = kind === 'box' ? 'boxes' : 'locations';
+    const t = kind === 'tool' ? 'tools' : kind === 'box' ? 'boxes' : 'locations';
     const r = await run(sb.from(t).update({ labeled: val }).eq('id', id).select().single()); putLocal(t, r);
   };
   $$('[data-done]').forEach(b => b.onclick = async () => {
-    const [kind, id] = b.dataset.done.split(':'); const rec = (kind === 'box' ? ix.box : ix.loc).get(id);
+    const [kind, id] = b.dataset.done.split(':'); const rec = (kind === 'tool' ? ix.tool : kind === 'box' ? ix.box : ix.loc).get(id);
     await mark(kind, id, !rec.labeled); viewLabels(params);
   });
   const ad = $('#allDone'); if (ad) ad.onclick = async () => {
-    if (!confirm(`Mark ${boxes.length + locs.length} labels as printed?`)) return;
-    for (const b of boxes) await mark('box', b.id, true); for (const l of locs) await mark('loc', l.id, true);
+    if (!confirm(`Mark ${boxes.length + locs.length + tools.length} labels as printed?`)) return;
+    for (const b of boxes) await mark('box', b.id, true); for (const l of locs) await mark('loc', l.id, true); for (const t of tools) await mark('tool', t.id, true);
     toast('All marked printed'); viewLabels(params);
   };
 }

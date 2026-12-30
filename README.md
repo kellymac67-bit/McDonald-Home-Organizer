@@ -58,6 +58,7 @@ Open the site → **First time here? Create your password** with your email → 
 - **Home devices (admin, under More):** link each Home Assistant area to a building or room, hide clutter, rename devices, and set how often each camera takes a picture.
 - **Box list:** with no search typed, the Organizer lists boxes by type — grouped by category in category order (Decorations › Christmas, Easter…, then Parts…), box numbers in order within each group. Typed searches still list the best matches first.
 - **Destroyed boxes (admin only):** on a box → *Mark as destroyed…* → pick the date (defaults to today). The box keeps its photos, contents and history, and the date and who marked it are saved; it drops off shelves, search, counts and labels. Organizer → *Destroyed boxes* lists them newest first; an admin opens one to *Undo*. Family members see destroyed boxes but can't mark or undo them — the database refuses it too. Needs `supabase/023_destroyed_boxes.sql` (remove with `023_destroyed_boxes_undo.sql`).
+- **Tools & loans (app 2.29.0 / bridge 1.2.6):** Organizer → *🔧 Tools* — add the tools you lend (photo, where it belongs, optional QR label `/t/TOOL-01`). Open or scan a tool → *Check out* (who, mobile number, due date, note, condition photo) → *Returned* when it's back; it shows where to put it. *Text reminder* opens a ready-written text to the borrower. Overdue tools show at the top of Home, and the bridge sends a phone alert once when overdue and every 7 days after. Borrowers never sign in. Needs `supabase/024_tool_loans.sql`. **To remove it:** download the list, run `supabase/024_tool_loans_undo.sql` (deletes the tool list and loan history) and revert the "Tool checkout" commit.
 - **Backup:** More → Download everything (spreadsheet). Destroyed boxes are included, with a *Destroyed on* column.
 
 ## Notes
@@ -70,7 +71,7 @@ Open the site → **First time here? Create your password** with your email → 
 |---|---|
 | `index.html`, `app.css`, `js/app.js` | The app |
 | `js/config.js` | Supabase address and key |
-| `supabase/001_setup.sql` … `023_destroyed_boxes.sql` | Database setup — run all, in order, in Supabase (`015_watt_check_undo.sql`, `017_automations_undo.sql`, `019_house_tour_undo.sql`, `020_emergency_undo.sql` and `023_destroyed_boxes_undo.sql` remove those features) |
+| `supabase/001_setup.sql` … `024_tool_loans.sql` | Database setup — run all, in order, in Supabase (`015_watt_check_undo.sql`, `017_automations_undo.sql`, `019_house_tour_undo.sql`, `020_emergency_undo.sql`, `023_destroyed_boxes_undo.sql` and `024_tool_loans_undo.sql` remove those features) |
 | `emergency.html`, `supabase/functions/emergency/` | Emergency page for fire / EMS (opened at /e) and its Edge Function |
 | `vendor/qrcode.mjs` | QR code maker for the emergency sign (qrcode-generator, MIT licence) |
 | `vendor/pannellum.*` | 360° photo viewer used by the house tour (Pannellum 2.5.6, MIT licence) |
