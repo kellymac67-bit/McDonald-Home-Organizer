@@ -2,7 +2,7 @@
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2';
 import { SUPABASE_URL, SUPABASE_KEY, PUBLIC_URL } from './config.js';
 
-const VERSION = '2.29.0';
+const VERSION = '2.29.1';
 const recoveryLink = /type=recovery/.test(location.hash);
 const configured = /^https:\/\//.test(SUPABASE_URL) && SUPABASE_KEY && !SUPABASE_KEY.startsWith('PASTE');
 const sb = configured ? createClient(SUPABASE_URL, SUPABASE_KEY, {
@@ -1108,7 +1108,9 @@ function groupByPlace(list) {
 
 // ---- each person's Home settings ----
 const SECTIONS = [['doors', 'Doors'], ['scenes', 'Scenes'], ['glance', 'At a glance & weather'], ['cameras', 'Cameras'], ['tools', 'Tools on loan'], ['boxes', 'Recent boxes']];
-const GLANCE_MAX = 8;
+const GLANCE_MAX = 16;
+// a camera's own motion / person / tamper sensors: not useful as an At a glance reading
+const isCamSensor = d => ['ring', 'tapo_control'].includes(d.platform) || (!!d.device_name && (S.devices || []).some(c => c.kind === 'camera' && c.device_name === d.device_name));
 const weatherDevices = () => shownDevices().filter(d => d.platform === 'ambient_station' && ['sensor', 'binary_sensor'].includes(d.kind));
 // the station's outside air temperature — never an "Inside temp" / indoor / feels-like / dew point reading
 const INDOOR_RE = /indoor|inside|\bin\b|tempinf|_in_/i;
@@ -2176,7 +2178,7 @@ function viewEditHome() {
   const draw = () => {
     const el = $('#eh'); if (!el) return;
     const p = prefs();
-    const sens = (S.devices || []).filter(d => d.enabled && ['sensor', 'binary_sensor'].includes(d.kind));
+    const sens = (S.devices || []).filter(d => d.enabled && ['sensor', 'binary_sensor'].includes(d.kind) && (!isCamSensor(d) || p.glance.includes(d.entity_id)));
     const cams = shownDevices().filter(d => d.kind === 'camera');
     el.innerHTML = `<p class="small muted" style="margin:0">This is your own Home screen — other family members set up theirs.</p>
       <section class="hsec"><div class="lab">Sections</div><div class="card" style="padding:2px 14px"><div class="list">
@@ -2187,7 +2189,7 @@ function viewEditHome() {
         ${p.scenes.map((id, i) => { const sc = sceneById(id); return `<div class="erow">${upDown(i, p.scenes.length, 'scenes')}<span class="grow" style="font-weight:650">${canControl() ? `<a href="/scene/${sc.id}" style="color:inherit">${esc(sc.name)}</a>` : esc(sc.name)}</span><button class="icb" data-rm="scenes:${i}" aria-label="Take ${esc(sc.name)} off my Home">✕</button></div>`; }).join('') || '<p class="small muted">None.</p>'}
       </div></div><div class="grid2"><button class="add" id="addScene">＋ Add a scene</button>${canControl() ? '<a class="add" href="/scene/new">＋ New scene</a>' : ''}</div></section>
 
-      <section class="hsec"><div class="lab">At a glance — pick up to ${GLANCE_MAX}</div><div class="chips" style="flex-wrap:wrap">
+      <section class="hsec"><div class="lab">At a glance — pick up to ${GLANCE_MAX} <span class="count">${p.glance.length} picked</span></div><div class="chips" style="flex-wrap:wrap">
         ${sens.map(d => `<button class="chip" data-gl="${esc(d.entity_id)}" aria-pressed="${p.glance.includes(d.entity_id)}">${esc(devName(d))}</button>`).join('') || '<span class="small muted">No sensors yet.</span>'}</div></section>
 
       ${canCams() ? `<section class="hsec"><div class="lab">Cameras — pick up to 2</div><div class="chips" style="flex-wrap:wrap">

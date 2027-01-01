@@ -187,7 +187,7 @@ mark{background:color-mix(in srgb,var(--accent) 35%,transparent);color:inherit;b
 .scrow .nm{font-weight:700;color:inherit;text-decoration:none;display:block}
 .sic{stroke:var(--brand);fill:none;stroke-width:2;stroke-linecap:round;stroke-linejoin:round;flex:none}
 .sbtn{min-width:54px}
-.glance{display:grid;gap:8px;text-align:center}
+.glance{display:grid;gap:14px 8px;text-align:center}
 .gv{font-size:22px;font-weight:750}
 .gv.alarm{color:var(--bad)}
 .qa{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px}
