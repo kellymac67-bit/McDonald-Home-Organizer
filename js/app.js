@@ -2,7 +2,7 @@
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2';
 import { SUPABASE_URL, SUPABASE_KEY, PUBLIC_URL } from './config.js';
 
-const VERSION = '2.29.1';
+const VERSION = '2.29.2';
 const recoveryLink = /type=recovery/.test(location.hash);
 const configured = /^https:\/\//.test(SUPABASE_URL) && SUPABASE_KEY && !SUPABASE_KEY.startsWith('PASTE');
 const sb = configured ? createClient(SUPABASE_URL, SUPABASE_KEY, {
@@ -2175,6 +2175,7 @@ function viewEditHome() {
   view().innerHTML = '<div id="eh" style="display:flex;flex-direction:column;gap:18px"></div>';
   const move = (arr, i, d) => { const a = [...arr]; const j = i + d; if (j < 0 || j >= a.length) return a; [a[i], a[j]] = [a[j], a[i]]; return a; };
   const upDown = (i, n, key) => `<button class="icb" data-mv="${key}:${i}:-1" aria-label="Move up" ${i === 0 ? 'disabled' : ''}>▲</button><button class="icb" data-mv="${key}:${i}:1" aria-label="Move down" ${i === n - 1 ? 'disabled' : ''}>▼</button>`;
+  let gq = '';   // At a glance search
   const draw = () => {
     const el = $('#eh'); if (!el) return;
     const p = prefs();
@@ -2189,8 +2190,10 @@ function viewEditHome() {
         ${p.scenes.map((id, i) => { const sc = sceneById(id); return `<div class="erow">${upDown(i, p.scenes.length, 'scenes')}<span class="grow" style="font-weight:650">${canControl() ? `<a href="/scene/${sc.id}" style="color:inherit">${esc(sc.name)}</a>` : esc(sc.name)}</span><button class="icb" data-rm="scenes:${i}" aria-label="Take ${esc(sc.name)} off my Home">✕</button></div>`; }).join('') || '<p class="small muted">None.</p>'}
       </div></div><div class="grid2"><button class="add" id="addScene">＋ Add a scene</button>${canControl() ? '<a class="add" href="/scene/new">＋ New scene</a>' : ''}</div></section>
 
-      <section class="hsec"><div class="lab">At a glance — pick up to ${GLANCE_MAX} <span class="count">${p.glance.length} picked</span></div><div class="chips" style="flex-wrap:wrap">
-        ${sens.map(d => `<button class="chip" data-gl="${esc(d.entity_id)}" aria-pressed="${p.glance.includes(d.entity_id)}">${esc(devName(d))}</button>`).join('') || '<span class="small muted">No sensors yet.</span>'}</div></section>
+      <section class="hsec"><div class="lab">At a glance — pick up to ${GLANCE_MAX} <span class="count" id="glN"></span></div>
+        <div class="chips" id="glOn" style="flex-wrap:wrap"></div>
+        <input type="search" id="glQ" value="${esc(gq)}" placeholder="Search readings — name, room or type…" aria-label="Search readings" autocomplete="off" enterkeyhint="search">
+        <div class="chips" id="glOff" style="flex-wrap:wrap"></div></section>
 
       ${canCams() ? `<section class="hsec"><div class="lab">Cameras — pick up to 2</div><div class="chips" style="flex-wrap:wrap">
         ${cams.map(d => `<button class="chip" data-cm="${esc(d.entity_id)}" aria-pressed="${p.cameras.includes(d.entity_id)}">${esc(devName(d))}</button>`).join('')}</div></section>` : ''}
@@ -2201,7 +2204,20 @@ function viewEditHome() {
     $$('[data-mv]', el).forEach(b => b.onclick = async () => { const [k, i, d] = b.dataset.mv.split(':'); await savePrefs({ [k]: move(prefs()[k], +i, +d) }); draw(); });
     $$('[data-rm]', el).forEach(b => b.onclick = async () => { const [k, i] = b.dataset.rm.split(':'); const a = [...prefs()[k]]; a.splice(+i, 1); await savePrefs({ [k]: a }); draw(); });
     $$('[data-sec]', el).forEach(b => b.onclick = async () => { await savePrefs({ sections: prefs().sections.map(s => s.key === b.dataset.sec ? { ...s, show: !s.show } : s) }); draw(); });
-    $$('[data-gl]', el).forEach(b => b.onclick = async () => { let g = [...prefs().glance]; const id = b.dataset.gl; g = g.includes(id) ? g.filter(x => x !== id) : g.length >= GLANCE_MAX ? (toast(`Up to ${GLANCE_MAX} — take one off first`), g) : [...g, id]; await savePrefs({ glance: g }); draw(); });
+    // At a glance: picked readings on top (in Home order), the rest below, narrowed by the search box
+    const drawGlance = () => {
+      const on = prefs().glance, words = norm(gq.trim()).split(/\s+/).filter(Boolean);
+      const chip = (d, x) => `<button class="chip" data-gl="${esc(d.entity_id)}" aria-pressed="${x}">${esc(devName(d))}${x ? ' <span aria-hidden="true">✕</span>' : ''}</button>`;
+      const hay = d => norm([devName(d), d.name, d.device_name, d.location_id ? placeName(d) : '', d.ha_area, d.device_class, d.device_class === 'moisture' ? 'water leak' : ''].join(' '));
+      const left = sens.filter(d => !on.includes(d.entity_id)), hits = left.filter(d => { const h = hay(d); return words.every(w => h.includes(w)); })
+        .sort((a, b) => devName(a).localeCompare(devName(b)));
+      $('#glN', el).textContent = `${on.length} picked`;
+      $('#glOn', el).innerHTML = on.map(id => S.devices.find(d => d.entity_id === id)).filter(Boolean).map(d => chip(d, true)).join('') || '<span class="small muted">None picked yet.</span>';
+      $('#glOff', el).innerHTML = hits.map(d => chip(d, false)).join('') || `<span class="small muted">${left.length ? `Nothing else matches “${esc(gq.trim())}”.` : 'No other sensors.'}</span>`;
+      $$('[data-gl]', el).forEach(b => b.onclick = async () => { let g = [...prefs().glance]; const id = b.dataset.gl; g = g.includes(id) ? g.filter(x => x !== id) : g.length >= GLANCE_MAX ? (toast(`Up to ${GLANCE_MAX} — take one off first`), g) : [...g, id]; await savePrefs({ glance: g }); drawGlance(); });
+    };
+    $('#glQ', el).oninput = e => { gq = e.target.value; drawGlance(); };
+    drawGlance();
     $$('[data-cm]', el).forEach(b => b.onclick = async () => { let g = [...prefs().cameras]; const id = b.dataset.cm; g = g.includes(id) ? g.filter(x => x !== id) : g.length >= 2 ? (toast('Up to 2 — take one off first'), g) : [...g, id]; await savePrefs({ cameras: g }); draw(); });
     $('#addScene').onclick = () => {
       const left = sortedScenes().filter(s => !prefs().scenes.includes(s.id));
