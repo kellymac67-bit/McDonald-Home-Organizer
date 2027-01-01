@@ -188,6 +188,8 @@ mark{background:color-mix(in srgb,var(--accent) 35%,transparent);color:inherit;b
 .sic{stroke:var(--brand);fill:none;stroke-width:2;stroke-linecap:round;stroke-linejoin:round;flex:none}
 .sbtn{min-width:54px}
 .glance{display:grid;gap:14px 8px;text-align:center}
+.grip{touch-action:none;cursor:grab;user-select:none;-webkit-user-select:none;color:var(--muted);font-size:20px;min-width:36px;min-height:44px;display:flex;align-items:center;justify-content:center;flex:none}
+.erow.dragging{background:color-mix(in srgb,var(--brand) 14%,var(--surface));border-radius:10px}
 .gv{font-size:22px;font-weight:750}
 .gv.alarm{color:var(--bad)}
 .qa{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px}

@@ -2,7 +2,7 @@
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2';
 import { SUPABASE_URL, SUPABASE_KEY, PUBLIC_URL } from './config.js';
 
-const VERSION = '2.29.2';
+const VERSION = '2.29.3';
 const recoveryLink = /type=recovery/.test(location.hash);
 const configured = /^https:\/\//.test(SUPABASE_URL) && SUPABASE_KEY && !SUPABASE_KEY.startsWith('PASTE');
 const sb = configured ? createClient(SUPABASE_URL, SUPABASE_KEY, {
@@ -2191,7 +2191,8 @@ function viewEditHome() {
       </div></div><div class="grid2"><button class="add" id="addScene">＋ Add a scene</button>${canControl() ? '<a class="add" href="/scene/new">＋ New scene</a>' : ''}</div></section>
 
       <section class="hsec"><div class="lab">At a glance — pick up to ${GLANCE_MAX} <span class="count" id="glN"></span></div>
-        <div class="chips" id="glOn" style="flex-wrap:wrap"></div>
+        <div class="card" style="padding:2px 14px"><div class="list" id="glOn"></div></div>
+        <div class="small muted">Drag ☰ or use the arrows to change the order. They fill your Home four across.</div>
         <input type="search" id="glQ" value="${esc(gq)}" placeholder="Search readings — name, room or type…" aria-label="Search readings" autocomplete="off" enterkeyhint="search">
         <div class="chips" id="glOff" style="flex-wrap:wrap"></div></section>
 
@@ -2207,14 +2208,33 @@ function viewEditHome() {
     // At a glance: picked readings on top (in Home order), the rest below, narrowed by the search box
     const drawGlance = () => {
       const on = prefs().glance, words = norm(gq.trim()).split(/\s+/).filter(Boolean);
-      const chip = (d, x) => `<button class="chip" data-gl="${esc(d.entity_id)}" aria-pressed="${x}">${esc(devName(d))}${x ? ' <span aria-hidden="true">✕</span>' : ''}</button>`;
+      const chip = d => `<button class="chip" data-gl="${esc(d.entity_id)}" aria-pressed="false">${esc(devName(d))}</button>`;
+      const row = (d, i) => `<div class="erow" data-row="${esc(d.entity_id)}"><span class="grip" aria-hidden="true">☰</span>
+        <button class="icb" data-gmv="${i}:-1" aria-label="Move ${esc(devName(d))} up" ${i ? '' : 'disabled'}>▲</button><button class="icb" data-gmv="${i}:1" aria-label="Move ${esc(devName(d))} down" ${i < on.length - 1 ? '' : 'disabled'}>▼</button>
+        <span class="grow" style="font-weight:650;min-width:0">${esc(devName(d))}</span><button class="icb" data-gl="${esc(d.entity_id)}" aria-pressed="true" aria-label="Take ${esc(devName(d))} off my Home">✕</button></div>`;
       const hay = d => norm([devName(d), d.name, d.device_name, d.location_id ? placeName(d) : '', d.ha_area, d.device_class, d.device_class === 'moisture' ? 'water leak' : ''].join(' '));
       const left = sens.filter(d => !on.includes(d.entity_id)), hits = left.filter(d => { const h = hay(d); return words.every(w => h.includes(w)); })
         .sort((a, b) => devName(a).localeCompare(devName(b)));
       $('#glN', el).textContent = `${on.length} picked`;
-      $('#glOn', el).innerHTML = on.map(id => S.devices.find(d => d.entity_id === id)).filter(Boolean).map(d => chip(d, true)).join('') || '<span class="small muted">None picked yet.</span>';
-      $('#glOff', el).innerHTML = hits.map(d => chip(d, false)).join('') || `<span class="small muted">${left.length ? `Nothing else matches “${esc(gq.trim())}”.` : 'No other sensors.'}</span>`;
+      $('#glOn', el).innerHTML = on.map(id => S.devices.find(d => d.entity_id === id)).filter(Boolean).map(row).join('') || '<p class="small muted">None picked yet.</p>';
+      $('#glOff', el).innerHTML = hits.map(chip).join('') || `<span class="small muted">${left.length ? `Nothing else matches “${esc(gq.trim())}”.` : 'No other sensors.'}</span>`;
       $$('[data-gl]', el).forEach(b => b.onclick = async () => { let g = [...prefs().glance]; const id = b.dataset.gl; g = g.includes(id) ? g.filter(x => x !== id) : g.length >= GLANCE_MAX ? (toast(`Up to ${GLANCE_MAX} — take one off first`), g) : [...g, id]; await savePrefs({ glance: g }); drawGlance(); });
+      $$('[data-gmv]', el).forEach(b => b.onclick = async () => { const [i, d] = b.dataset.gmv.split(':').map(Number); await savePrefs({ glance: move(prefs().glance, i, d) }); drawGlance(); });
+      // drag by the ☰ handle: the other rows step around the one being dragged
+      $$('.grip', el).forEach(h => h.onpointerdown = e => {
+        if (e.button) return;
+        e.preventDefault(); h.setPointerCapture(e.pointerId);
+        const r = h.parentElement, list = r.parentElement; r.classList.add('dragging');
+        h.onpointermove = m => {
+          if (m.clientY < 90) scrollBy(0, -10); else if (m.clientY > innerHeight - 110) scrollBy(0, 10);
+          for (let p; (p = r.previousElementSibling) && m.clientY < p.getBoundingClientRect().top + p.offsetHeight / 2;) r.after(p);
+          for (let n; (n = r.nextElementSibling) && m.clientY > n.getBoundingClientRect().top + n.offsetHeight / 2;) r.before(n);
+        };
+        h.onpointerup = h.onpointercancel = async () => {
+          h.onpointermove = h.onpointerup = h.onpointercancel = null; r.classList.remove('dragging');
+          await savePrefs({ glance: $$('[data-row]', list).map(x => x.dataset.row) }); drawGlance();
+        };
+      });
     };
     $('#glQ', el).oninput = e => { gq = e.target.value; drawGlance(); };
     drawGlance();
