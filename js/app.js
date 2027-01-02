@@ -2,7 +2,7 @@
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2';
 import { SUPABASE_URL, SUPABASE_KEY, PUBLIC_URL } from './config.js';
 
-const VERSION = '2.29.3';
+const VERSION = '2.30.0';
 const recoveryLink = /type=recovery/.test(location.hash);
 const configured = /^https:\/\//.test(SUPABASE_URL) && SUPABASE_KEY && !SUPABASE_KEY.startsWith('PASTE');
 const sb = configured ? createClient(SUPABASE_URL, SUPABASE_KEY, {
@@ -12,11 +12,11 @@ const sb = configured ? createClient(SUPABASE_URL, SUPABASE_KEY, {
 // ---------- state ----------
 const S = {
   email: '', me: null,
-  members: [], categories: [], locations: [], boxes: [], items: [], photos: [], tools: [], tool_loans: [], toolsErr: '', devices: [], bridge: null, areaLinks: [], scenes: [], prefsRaw: {},
+  members: [], categories: [], locations: [], boxes: [], items: [], photos: [], tools: [], tool_loans: [], tool_photos: [], toolsErr: '', devices: [], bridge: null, areaLinks: [], scenes: [], prefsRaw: {},
   loadedAt: 0, q: '', cat: '', sub: '', cleanup: null, urls: new Map(),
 };
 const ix = { catKids: new Map(), cat: new Map(), loc: new Map(), box: new Map(), boxByCode: new Map(), locByCode: new Map(),
-  itemsByBox: new Map(), photosByBox: new Map(), photosByLoc: new Map(), kids: new Map(), tool: new Map(), toolByCode: new Map(), loansByTool: new Map() };
+  itemsByBox: new Map(), photosByBox: new Map(), photosByLoc: new Map(), kids: new Map(), tool: new Map(), toolByCode: new Map(), loansByTool: new Map(), photosByTool: new Map() };
 
 // ---------- helpers ----------
 const $ = (sel, root = document) => root.querySelector(sel);
@@ -62,6 +62,8 @@ function reindex() {
   S.items.forEach(i => { if (!ix.itemsByBox.has(i.box_id)) ix.itemsByBox.set(i.box_id, []); ix.itemsByBox.get(i.box_id).push(i); });
   S.tools.forEach(t => { ix.tool.set(t.id, t); ix.toolByCode.set(t.code, t); });
   S.tool_loans.forEach(l => { if (!ix.loansByTool.has(l.tool_id)) ix.loansByTool.set(l.tool_id, []); ix.loansByTool.get(l.tool_id).push(l); });
+  S.tool_photos.forEach(p => { if (!ix.photosByTool.has(p.tool_id)) ix.photosByTool.set(p.tool_id, []); ix.photosByTool.get(p.tool_id).push(p); });
+  for (const arr of ix.photosByTool.values()) arr.sort((a, b) => a.sort - b.sort || a.created_at.localeCompare(b.created_at));
   for (const arr of ix.loansByTool.values()) arr.sort((a, b) => b.lent_on.localeCompare(a.lent_on) || b.created_at.localeCompare(a.created_at));
   S.photos.forEach(p => {
     const m = p.box_id ? ix.photosByBox : ix.photosByLoc; const k = p.box_id || p.location_id;
@@ -287,18 +289,20 @@ async function shrink(file, max, quality) {
     return await new Promise(r => c.toBlob(r, 'image/jpeg', quality));
   } finally { URL.revokeObjectURL(url); }
 }
+const photoTable = p => p.tool_id ? 'tool_photos' : 'photos';
 async function uploadPhotos(files, owner) {
   const list = [...files]; let done = 0;
   for (const f of list) {
     toast(`Uploading photo ${done + 1} of ${list.length}…`, 60000);
     try {
       const [full, thumb] = await Promise.all([shrink(f, 1600, 0.82), shrink(f, 420, 0.72)]);
-      const folder = owner.box_id ? `boxes/${owner.box_id}` : `places/${owner.location_id}`;
+      const folder = owner.tool_id ? 'tools' : owner.box_id ? `boxes/${owner.box_id}` : `places/${owner.location_id}`;
       const id = crypto.randomUUID(); const path = `${folder}/${id}.jpg`; const thumb_path = `${folder}/${id}_t.jpg`;
       await run(sb.storage.from('photos').upload(path, full, { contentType: 'image/jpeg' }));
       await run(sb.storage.from('photos').upload(thumb_path, thumb, { contentType: 'image/jpeg' }));
-      const row = await run(sb.from('photos').insert({ ...owner, path, thumb_path }).select().single());
-      putLocal('photos', row); done++;
+      const table = photoTable(owner);
+      const row = await run(sb.from(table).insert({ ...owner, path, thumb_path }).select().single());
+      putLocal(table, row); done++;
     } catch (e) { console.error(e); toast(`Couldn't upload ${f.name || 'a photo'}`, 4000); }
   }
   if (done) toast(`${plural(done, 'photo')} added`);
@@ -317,15 +321,20 @@ async function openViewer(list, i, rerender) {
   const show = async () => {
     const p = list[i];
     v.innerHTML = `<div class="bar"><button class="btn sm" data-x>Close</button><span style="color:#fff;align-self:center">${i + 1} / ${list.length}</span><button class="btn sm" data-del>Delete</button></div>
-      <img data-path="${esc(p.path)}" alt=""><div class="bar b"><button class="btn" data-p ${i === 0 ? 'disabled' : ''}>‹ Prev</button><button class="btn" data-n ${i === list.length - 1 ? 'disabled' : ''}>Next ›</button></div>`;
+      <img data-path="${esc(p.path)}" alt=""><div class="bar b"><button class="btn" data-p ${i === 0 ? 'disabled' : ''}>‹ Prev</button>${p.tool_id && i > 0 ? '<button class="btn" data-main>Make main photo</button>' : ''}<button class="btn" data-n ${i === list.length - 1 ? 'disabled' : ''}>Next ›</button></div>`;
     $('[data-x]', v).onclick = () => v.remove();
     $('[data-p]', v).onclick = () => { i--; show(); };
     $('[data-n]', v).onclick = () => { i++; show(); };
+    const mb = $('[data-main]', v); if (mb) mb.onclick = async () => {
+      mb.disabled = true;
+      try { putLocal('tool_photos', await run(sb.from('tool_photos').update({ sort: list[0].sort - 1 }).eq('id', p.id).select().single())); } catch { mb.disabled = false; return; }
+      v.remove(); toast('Main photo changed'); rerender();
+    };
     $('[data-del]', v).onclick = async () => {
       if (!confirm('Delete this photo?')) return;
       await sb.storage.from('photos').remove([p.path, p.thumb_path]);
-      await run(sb.from('photos').delete().eq('id', p.id));
-      dropLocal('photos', p.id); v.remove(); toast('Photo deleted'); rerender();
+      await run(sb.from(photoTable(p)).delete().eq('id', p.id));
+      dropLocal(photoTable(p), p.id); v.remove(); toast('Photo deleted'); rerender();
     };
     await hydrate(v);
   };
@@ -3281,11 +3290,19 @@ const ymd = (d = new Date()) => `${d.getFullYear()}-${String(d.getMonth() + 1).p
 const dayOf = s => new Date(`${s}T12:00:00`);
 const addDays = (s, n) => { const d = dayOf(s); d.setDate(d.getDate() + n); return ymd(d); };
 const daysPast = s => Math.round((dayOf(ymd()) - dayOf(s)) / 864e5);
+async function fetchToolPhotos() {   // in pages: several photos per tool can pass the 1,000-row limit
+  const data = [];
+  for (let from = 0; ; from += 1000) {
+    const r = await sb.from('tool_photos').select('*').order('created_at').order('id').range(from, from + 999);
+    if (r.error) return r; data.push(...r.data); if (r.data.length < 1000) return { data };
+  }
+}
+const toolPhotos = t => ix.photosByTool.get(t.id) || [];
 async function loadTools() {
-  const [t, l] = await Promise.all([sb.from('tools').select('*').order('name').limit(1000), sb.from('tool_loans').select('*').order('created_at', { ascending: false }).limit(1000)]);
-  const e = t.error || l.error;
+  const [t, l, p] = await Promise.all([sb.from('tools').select('*').order('name').limit(1000), sb.from('tool_loans').select('*').order('created_at', { ascending: false }).limit(1000), fetchToolPhotos()]);
+  const e = t.error || l.error || p.error;
   S.toolsErr = e ? (/schema cache|does not exist/i.test(e.message) ? 'setup' : e.message) : '';
-  if (!e) { S.tools = t.data; S.tool_loans = l.data; }
+  if (!e) { S.tools = t.data; S.tool_loans = l.data; S.tool_photos = p.data; }
 }
 const toolLoans = t => ix.loansByTool.get(t.id) || [];
 const openLoan = t => toolLoans(t).find(l => !l.returned_at);
@@ -3307,7 +3324,7 @@ function toolsSummary() {
 }
 function toolRow(t, toks = []) {
   const l = openLoan(t);
-  return `<a class="boxrow" href="/t/${esc(t.code)}">${t.thumb_path ? `<img class="thumb" data-path="${esc(t.thumb_path)}" alt="">` : '<div class="thumb">🔧</div>'}
+  return `<a class="boxrow" href="/t/${esc(t.code)}">${toolPhotos(t)[0] ? `<img class="thumb" data-path="${esc(toolPhotos(t)[0].thumb_path)}" alt="">` : '<div class="thumb">🔧</div>'}
     <div style="min-width:0"><div class="t">${highlight(t.name, toks)}</div>
     ${l ? `<div class="s" style="color:var(--fg)">👤 <b>${highlight(l.borrower, toks)}</b> · <span ${isOverdue(l) ? 'style="color:var(--bad);font-weight:700"' : ''}>${esc(dueText(l))}</span></div>` : ''}
     <div class="s"><span class="code" style="font-size:12px">${highlight(t.code, toks)}</span> · ${toolHome(t) ? '📍 ' + esc(toolHome(t)) : 'No place set'}</div></div></a>`;
@@ -3318,13 +3335,13 @@ function toolMatches(toks) {
 function toolsNotReady() {
   if (!S.toolsErr) return false;
   view().innerHTML = S.toolsErr === 'setup'
-    ? '<div class="card"><h2>One setup step left</h2><p class="small" style="margin:0">Run <b>supabase/024_tool_loans.sql</b> in the Supabase SQL Editor, then tap Check again.</p><button class="btn primary" id="tRetry">Check again</button></div>'
+    ? '<div class="card"><h2>One setup step left</h2><p class="small" style="margin:0">Run <b>supabase/024_tool_loans.sql</b> and then <b>025_tool_photos.sql</b> in the Supabase SQL Editor, then tap Check again.</p><button class="btn primary" id="tRetry">Check again</button></div>'
     : `<div class="card">Couldn't load your tools: ${esc(S.toolsErr)}<button class="btn" id="tRetry">Try again</button></div>`;
   $('#tRetry').onclick = async () => { await loadTools(); reindex(); render(); };
   return true;
 }
-// one photo for a tool or a loan (kept in the private photos bucket)
-async function uploadToolPhoto(file) {
+// the condition photo for a loan (kept in the private photos bucket)
+async function uploadLoanPhoto(file) {
   const [full, thumb] = await Promise.all([shrink(file, 1600, 0.82), shrink(file, 420, 0.72)]);
   const id = crypto.randomUUID(), photo_path = `tools/${id}.jpg`, thumb_path = `tools/${id}_t.jpg`;
   await run(sb.storage.from('photos').upload(photo_path, full, { contentType: 'image/jpeg' }));
@@ -3339,9 +3356,9 @@ async function busyBtn(btn, fn) {
   finally { btn.disabled = false; }
 }
 function wirePhotoPick(s) {
-  const i = $('#tPhoto', s); i.onchange = () => { $('#tPhotoT', s).textContent = i.files[0] ? '✓ Photo ready — tap to change' : '📷 Add a photo (optional)'; };
+  const i = $('#tPhoto', s); i.onchange = () => { $('#tPhotoT', s).textContent = i.files[0] ? `✓ ${plural(i.files.length, 'photo')} ready — tap to change` : '📷 Add a photo (optional)'; };
 }
-const photoPick = label => `<label class="btn" style="cursor:pointer"><span id="tPhotoT">📷 ${label}</span><input type="file" id="tPhoto" accept="image/*" hidden></label>`;
+const photoPick = (label, many = false) => `<label class="btn" style="cursor:pointer"><span id="tPhotoT">📷 ${label}</span><input type="file" id="tPhoto" accept="image/*" ${many ? 'multiple' : ''} hidden></label>`;
 
 let toolQ = '';
 function viewTools() {
@@ -3381,7 +3398,7 @@ function toolSheet(t = null, code = '') {
       <optgroup label="Boxes">${[...S.boxes].sort((a, b) => a.code.localeCompare(b.code, undefined, { numeric: true })).map(b => `<option value="box:${b.id}" ${t?.box_id === b.id ? 'selected' : ''}>${esc(b.code)} — ${esc(b.title)}</option>`).join('')}</optgroup></select></label>
     <div id="tLvl"></div>
     <label class="f">Notes<input id="tNotes" value="${esc(t?.notes || '')}" placeholder="Serial number, what goes with it…"></label>
-    ${photoPick(t?.photo_path ? 'Change the photo' : 'Add a photo (optional)')}
+    ${t ? '<p class="small muted" style="margin:0">Add or change photos on the tool\'s page.</p>' : photoPick('Add photos (optional)', true)}
     <button class="btn primary" id="tSave">${t ? 'Save' : 'Add tool'}</button>`);
   let lvl = t?.level || null;
   const homeLoc = () => { const v = $('#tHome', s).value; return v.startsWith('loc:') ? ix.loc.get(v.slice(4)) : null; };
@@ -3390,14 +3407,15 @@ function toolSheet(t = null, code = '') {
     $('#tLvl', s).innerHTML = n > 1 ? `<div class="lab" style="margin-bottom:6px">Level (1 = bottom)</div>${levelButtons(n, lvl)}` : '';
     $$('[data-lvl]', s).forEach(b => b.onclick = () => { lvl = +b.dataset.lvl; drawLvl(); });
   };
-  $('#tHome', s).onchange = () => { lvl = null; drawLvl(); }; drawLvl(); wirePhotoPick(s);
+  $('#tHome', s).onchange = () => { lvl = null; drawLvl(); }; drawLvl(); if (!t) wirePhotoPick(s);
   $('#tSave', s).onclick = e => busyBtn(e.currentTarget, async () => {
     const name = $('#tName', s).value.trim(); if (!name) return toast('Give the tool a name');
-    const v = $('#tHome', s).value, f = $('#tPhoto', s).files[0];
-    const row = { name, notes: $('#tNotes', s).value.trim(), location_id: v.startsWith('loc:') ? v.slice(4) : null, box_id: v.startsWith('box:') ? v.slice(4) : null, level: lvl, ...(f ? await uploadToolPhoto(f) : {}) };
+    const v = $('#tHome', s).value, files = t ? [] : [...$('#tPhoto', s).files];
+    const row = { name, notes: $('#tNotes', s).value.trim(), location_id: v.startsWith('loc:') ? v.slice(4) : null, box_id: v.startsWith('box:') ? v.slice(4) : null, level: lvl };
     const saved = await run(t ? sb.from('tools').update(row).eq('id', t.id).select().single() : sb.from('tools').insert({ ...row, code: code || nextToolCode() }).select().single());
-    if (t && f) await dropToolPhotos([t]);
-    putLocal('tools', saved); closeSheet(); toast(t ? 'Saved' : `${saved.name} added`);
+    putLocal('tools', saved);
+    if (files.length) await uploadPhotos(files, { tool_id: saved.id });
+    closeSheet(); toast(t ? 'Saved' : `${saved.name} added`);
     if (t) viewTool(saved.code); else go(`/t/${saved.code}`, !!code);
   });
 }
@@ -3424,7 +3442,7 @@ function loanSheet(t, l = null) {
     if (!borrower) return toast('Enter who is borrowing it');
     if (!lent_on) return toast('Pick the date it went out');
     if (due_on && due_on < lent_on) return toast('The due date is before the day it went out');
-    const row = { borrower, phone: tel.value.trim(), lent_on, due_on, note: $('#lNote', s).value.trim(), ...(f ? await uploadToolPhoto(f) : {}) };
+    const row = { borrower, phone: tel.value.trim(), lent_on, due_on, note: $('#lNote', s).value.trim(), ...(f ? await uploadLoanPhoto(f) : {}) };
     if (l && l.due_on !== due_on) row.overdue_notified_on = null;   // new due date → fresh overdue alert
     const saved = await run(l ? sb.from('tool_loans').update(row).eq('id', l.id).select().single() : sb.from('tool_loans').insert({ ...row, tool_id: t.id }).select().single());
     if (l && f) await dropToolPhotos([l]);
@@ -3458,6 +3476,7 @@ function viewTool(code) {
     $('#tMk').onclick = () => toolSheet(null, code); return;
   }
   const l = openLoan(t), past = toolLoans(t).filter(x => x.returned_at);
+  const pics = toolPhotos(t);
   const num = (l?.phone || '').replace(/[^\d+]/g, '');
   view().innerHTML = `${l ? `<div class="card" ${isOverdue(l) ? 'style="border-color:var(--bad);background:var(--bad-soft)"' : ''}><div class="lab">On loan to</div><div style="font-size:20px;font-weight:700">${esc(l.borrower)}</div>
       <div><b ${isOverdue(l) ? 'style="color:var(--bad)"' : ''}>${esc(dueText(l).replace(/^./, c => c.toUpperCase()))}</b> <span class="muted">· out since ${fmtDate(dayOf(l.lent_on))}</span></div>
@@ -3465,14 +3484,15 @@ function viewTool(code) {
       <button class="btn primary" id="tBack">Returned</button>
       <div class="row">${num ? `<a class="btn sm" href="sms:${esc(num)}?&body=${encodeURIComponent(reminderText(t, l))}">💬 Text reminder</a><a class="btn sm" href="tel:${esc(num)}">📞 Call</a>` : ''}<button class="btn sm" id="tChg">${num ? 'Change' : 'Change or add a number'}</button>${l.photo_path ? '<button class="btn sm" id="tCond">Condition photo</button>' : ''}</div></div>`
     : '<button class="btn primary" id="tOut">Check out</button>'}
-    ${t.photo_path ? `<button id="tPic" style="border:0;padding:0;background:none;cursor:pointer" aria-label="Open photo"><img data-path="${esc(t.photo_path)}" alt="${esc(t.name)}" style="border-radius:var(--r);width:100%;max-height:44vh;object-fit:cover"></button>` : ''}
+    ${pics[0] ? `<button data-photo="0" style="border:0;padding:0;background:none;cursor:pointer" aria-label="Open main photo"><img data-path="${esc(pics[0].path)}" alt="${esc(t.name)}" style="border-radius:var(--r);width:100%;max-height:44vh;object-fit:cover"></button>` : ''}
+    <div class="photos">${pics.slice(1).map((p, n) => `<button data-photo="${n + 1}"><img data-path="${esc(p.thumb_path)}" alt="Photo ${n + 2}"></button>`).join('')}<label class="add" style="aspect-ratio:1;border-radius:10px;cursor:pointer;text-align:center">＋ Add photo<input type="file" id="toolPhotos" accept="image/*" multiple hidden></label></div>
     <div class="card"><h2>Details <button class="btn sm" id="tEdit">Edit</button></h2><div><span class="lab">Belongs at</span><br>${toolHome(t) ? '📍 ' + esc(toolHome(t)) : '<span class="muted">Not set</span>'}</div>${t.notes ? `<div><span class="lab">Notes</span><br>${esc(t.notes)}</div>` : ''}</div>
     <div class="card" style="padding:10px 14px 4px"><h2>Past loans <span class="count">${past.length}</span></h2><div class="list">${past.map(x => `<div class="locrow" data-loan="${x.id}" role="button" tabindex="0" style="cursor:pointer"><div><span class="nm">${esc(x.borrower)}</span><div class="small muted">${fmtDate(dayOf(x.lent_on))} – ${fmtDate(x.returned_at)}${x.return_note ? ` · ${esc(x.return_note)}` : ''}</div></div><span class="muted">›</span></div>`).join('') || '<p class="muted small">None yet.</p>'}</div></div>
     ${labelCard('tool', t)}
     <button class="btn danger" id="tDel">Delete this tool</button>`;
   const on = (id, fn) => { const b = $(id); if (b) b.onclick = fn; };
   on('#tOut', () => loanSheet(t)); on('#tBack', () => returnSheet(t, l)); on('#tChg', () => loanSheet(t, l)); on('#tEdit', () => toolSheet(t));
-  on('#tPic', () => openImage(t.photo_path, t.name, 'photos')); on('#tCond', () => openImage(l.photo_path, `Lent ${fmtDate(dayOf(l.lent_on))}`, 'photos'));
+  wirePhotos(view(), pics, { tool_id: t.id }, () => viewTool(code)); on('#tCond', () => openImage(l.photo_path, `Lent ${fmtDate(dayOf(l.lent_on))}`, 'photos'));
   on('#toggleLabel', async () => { putLocal('tools', await run(sb.from('tools').update({ labeled: !t.labeled }).eq('id', t.id).select().single())); viewTool(code); });
   wireCopy(view());
   $$('[data-loan]').forEach(el => el.onclick = () => {
@@ -3487,9 +3507,9 @@ function viewTool(code) {
   });
   on('#tDel', e => busyBtn(e.currentTarget, async () => {
     if (!confirm(`Delete ${t.name}${toolLoans(t).length ? ' and its loan history' : ''}?${l ? ` It is still on loan to ${l.borrower}.` : ''} This can't be undone.`)) return;
-    const pics = [t, ...toolLoans(t)];
-    await run(sb.from('tools').delete().eq('id', t.id)); await dropToolPhotos(pics);
-    S.tool_loans = S.tool_loans.filter(x => x.tool_id !== t.id); dropLocal('tools', t.id); toast('Deleted'); go('/tools', true);
+    const gone = [t, ...toolLoans(t), ...pics.map(p => ({ photo_path: p.path, thumb_path: p.thumb_path }))];
+    await run(sb.from('tools').delete().eq('id', t.id)); await dropToolPhotos(gone);
+    S.tool_loans = S.tool_loans.filter(x => x.tool_id !== t.id); S.tool_photos = S.tool_photos.filter(x => x.tool_id !== t.id); dropLocal('tools', t.id); toast('Deleted'); go('/tools', true);
   }));
   hydrate(view());
 }
