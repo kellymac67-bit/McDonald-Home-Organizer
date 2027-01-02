@@ -306,3 +306,13 @@ a.chip{text-decoration:none;color:inherit}
 
 /* category chips on Search wrap onto extra lines so every category shows */
 #catRow,#subRow{flex-wrap:wrap;overflow:visible}
+
+/* shopping list */
+.shoprow{display:flex;align-items:center;gap:12px;padding:10px 0}
+.shopimg{border:0;padding:0;background:none;flex:none;cursor:pointer}
+div.shopimg{background:var(--surface-2);cursor:default}
+.shoptx{display:flex;flex-direction:column;text-decoration:none;color:inherit;overflow-wrap:anywhere}
+.tick{width:44px;height:44px;border-radius:50%;border:2px solid var(--line);background:none;color:transparent;font-size:20px;font-weight:800;cursor:pointer;flex:none}
+.tick[aria-checked=true]{background:var(--ok);border-color:var(--ok);color:#fff}
+.shoprow.got .shoptx{opacity:.6;text-decoration:line-through}
+.sheet .chips{flex:none}

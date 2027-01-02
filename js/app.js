@@ -2,7 +2,7 @@
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2';
 import { SUPABASE_URL, SUPABASE_KEY, PUBLIC_URL } from './config.js';
 
-const VERSION = '2.30.0';
+const VERSION = '2.31.0';
 const recoveryLink = /type=recovery/.test(location.hash);
 const configured = /^https:\/\//.test(SUPABASE_URL) && SUPABASE_KEY && !SUPABASE_KEY.startsWith('PASTE');
 const sb = configured ? createClient(SUPABASE_URL, SUPABASE_KEY, {
@@ -12,11 +12,11 @@ const sb = configured ? createClient(SUPABASE_URL, SUPABASE_KEY, {
 // ---------- state ----------
 const S = {
   email: '', me: null,
-  members: [], categories: [], locations: [], boxes: [], items: [], photos: [], tools: [], tool_loans: [], tool_photos: [], toolsErr: '', devices: [], bridge: null, areaLinks: [], scenes: [], prefsRaw: {},
+  members: [], categories: [], locations: [], boxes: [], items: [], photos: [], tools: [], tool_loans: [], tool_photos: [], toolsErr: '', shop_items: [], shop_photos: [], shopErr: '', offline: false, devices: [], bridge: null, areaLinks: [], scenes: [], prefsRaw: {},
   loadedAt: 0, q: '', cat: '', sub: '', cleanup: null, urls: new Map(),
 };
 const ix = { catKids: new Map(), cat: new Map(), loc: new Map(), box: new Map(), boxByCode: new Map(), locByCode: new Map(),
-  itemsByBox: new Map(), photosByBox: new Map(), photosByLoc: new Map(), kids: new Map(), tool: new Map(), toolByCode: new Map(), loansByTool: new Map(), photosByTool: new Map() };
+  itemsByBox: new Map(), photosByBox: new Map(), photosByLoc: new Map(), kids: new Map(), tool: new Map(), toolByCode: new Map(), loansByTool: new Map(), photosByTool: new Map(), shop: new Map(), shopByCode: new Map(), photosByShop: new Map() };
 
 // ---------- helpers ----------
 const $ = (sel, root = document) => root.querySelector(sel);
@@ -63,6 +63,9 @@ function reindex() {
   S.tools.forEach(t => { ix.tool.set(t.id, t); ix.toolByCode.set(t.code, t); });
   S.tool_loans.forEach(l => { if (!ix.loansByTool.has(l.tool_id)) ix.loansByTool.set(l.tool_id, []); ix.loansByTool.get(l.tool_id).push(l); });
   S.tool_photos.forEach(p => { if (!ix.photosByTool.has(p.tool_id)) ix.photosByTool.set(p.tool_id, []); ix.photosByTool.get(p.tool_id).push(p); });
+  S.shop_items.forEach(x => { ix.shop.set(x.id, x); ix.shopByCode.set(x.code, x); });
+  S.shop_photos.forEach(p => { if (!ix.photosByShop.has(p.shop_item_id)) ix.photosByShop.set(p.shop_item_id, []); ix.photosByShop.get(p.shop_item_id).push(p); });
+  for (const arr of ix.photosByShop.values()) arr.sort((a, b) => a.sort - b.sort || a.created_at.localeCompare(b.created_at));
   for (const arr of ix.photosByTool.values()) arr.sort((a, b) => a.sort - b.sort || a.created_at.localeCompare(b.created_at));
   for (const arr of ix.loansByTool.values()) arr.sort((a, b) => b.lent_on.localeCompare(a.lent_on) || b.created_at.localeCompare(a.created_at));
   S.photos.forEach(p => {
@@ -76,9 +79,11 @@ async function loadAll() {
     fetchAll('boxes'), fetchAll('items'), fetchAll('photos'),
   ]);
   Object.assign(S, { members, categories, locations, allBoxes: boxes, items, photos, loadedAt: Date.now() });
-  try { await Promise.all([loadDevices(), loadPrefs(), loadTools()]); } catch {}
+  try { await Promise.all([loadDevices(), loadPrefs(), loadTools(), loadShop()]); } catch {}
   S.me = members.find(m => m.email === S.email) || null;
+  S.offline = false;
   reindex();
+  if (S.me) { keepShop(); flushShop(); }
 }
 function putLocal(table, row) {
   if (table === 'boxes') table = 'allBoxes';
@@ -114,6 +119,7 @@ const firstPhoto = b => (ix.photosByBox.get(b.id) || [])[0];
 // signed photo URLs, fetched in batches for whatever is on screen
 async function hydrate(root = document) {
   const imgs = $$('img[data-path]', root).filter(i => !i.src);
+  if (S.offline) return hydrateOffline(imgs);
   const bucketOf = i => i.dataset.bucket || 'photos';
   const key = (b, p) => `${b}|${p}`;
   const byBucket = new Map();
@@ -177,7 +183,7 @@ const view = () => $('#view');
 const routes = [
   [/^\/$/, viewHomeDash], [/^\/organizer$/, viewOrganizer], [/^\/lights$/, viewLights], [/^\/cameras$/, viewCameras],
   [/^\/edit-home$/, viewEditHome], [/^\/weather$/, viewWeather], [/^\/scene\/([^/]+)$/, viewSceneEditor], [/^\/home$/, () => go('/', true)],
-  [/^\/b\/([^/]+)$/, viewBox], [/^\/destroyed$/, viewDestroyed], [/^\/tools$/, viewTools], [/^\/t\/([^/]+)$/, viewTool], [/^\/loc\/([^/]+)$/, viewLoc],
+  [/^\/b\/([^/]+)$/, viewBox], [/^\/destroyed$/, viewDestroyed], [/^\/shopping$/, viewShopping], [/^\/s\/([^/]+)$/, viewShopItem], [/^\/tools$/, viewTools], [/^\/t\/([^/]+)$/, viewTool], [/^\/loc\/([^/]+)$/, viewLoc],
   [/^\/places$/, viewPlaces], [/^\/scan$/, viewScan], [/^\/new$/, viewNewBox], [/^\/new-place$/, viewNewLoc],
   [/^\/devices$/, viewDeviceAdmin],
   [/^\/automations$/, viewAutomations], [/^\/automation\/new$/, viewAutoIdeas], [/^\/automation\/([^/]+)\/edit$/, viewAutoEdit], [/^\/automation\/([^/]+)$/, viewAutomation],
@@ -189,6 +195,7 @@ function render() {
   if (S.cleanup) { try { S.cleanup(); } catch {} S.cleanup = null; }
   closeSheet();
   if (!S.me) return;
+  if (S.offline) return viewShopping();
   const path = decodeURIComponent(location.pathname).replace(/\/+$/, '') || '/';
   const params = new URLSearchParams(location.search);
   for (const [re, fn] of routes) { const m = path.match(re); if (m) { window.scrollTo(0, 0); return fn(...m.slice(1), params); } }
@@ -262,8 +269,9 @@ function askLevel(l, current = null) {
     $('#lvlCancel', s).onclick = () => { closeSheet(); resolve(undefined); };
   });
 }
+const linkFor = kind => ({ tool: toolLink, box: boxLink, loc: locLink, shop: shopLink })[kind];
 function labelCard(kind, rec) {
-  const link = (kind === 'tool' ? toolLink : kind === 'box' ? boxLink : locLink)(rec.code);
+  const link = linkFor(kind)(rec.code);
   return `<div class="card"><h2>QR label <span class="pill">${rec.labeled ? '✓ Printed' : 'Not printed yet'}</span></h2>
     <div class="linkbox">${esc(link)}</div>
     <div class="small muted">In P-touch Editor: Insert → QR Code, paste this link. Put <b>${esc(rec.code)}</b> in large text beside it.</div>
@@ -289,14 +297,14 @@ async function shrink(file, max, quality) {
     return await new Promise(r => c.toBlob(r, 'image/jpeg', quality));
   } finally { URL.revokeObjectURL(url); }
 }
-const photoTable = p => p.tool_id ? 'tool_photos' : 'photos';
+const photoTable = p => p.shop_item_id ? 'shop_photos' : p.tool_id ? 'tool_photos' : 'photos';
 async function uploadPhotos(files, owner) {
   const list = [...files]; let done = 0;
   for (const f of list) {
     toast(`Uploading photo ${done + 1} of ${list.length}…`, 60000);
     try {
       const [full, thumb] = await Promise.all([shrink(f, 1600, 0.82), shrink(f, 420, 0.72)]);
-      const folder = owner.tool_id ? 'tools' : owner.box_id ? `boxes/${owner.box_id}` : `places/${owner.location_id}`;
+      const folder = owner.shop_item_id ? 'shopping' : owner.tool_id ? 'tools' : owner.box_id ? `boxes/${owner.box_id}` : `places/${owner.location_id}`;
       const id = crypto.randomUUID(); const path = `${folder}/${id}.jpg`; const thumb_path = `${folder}/${id}_t.jpg`;
       await run(sb.storage.from('photos').upload(path, full, { contentType: 'image/jpeg' }));
       await run(sb.storage.from('photos').upload(thumb_path, thumb, { contentType: 'image/jpeg' }));
@@ -316,21 +324,21 @@ function wirePhotos(root, list, owner, rerender) {
   const inp = $('input[type=file]', root);
   inp.onchange = async () => { if (inp.files.length) { await uploadPhotos(inp.files, owner); rerender(); } };
 }
-async function openViewer(list, i, rerender) {
+async function openViewer(list, i, rerender, lookOnly = false) {
   const v = document.createElement('div'); v.className = 'viewer'; v.id = 'viewer';
   const show = async () => {
     const p = list[i];
-    v.innerHTML = `<div class="bar"><button class="btn sm" data-x>Close</button><span style="color:#fff;align-self:center">${i + 1} / ${list.length}</span><button class="btn sm" data-del>Delete</button></div>
-      <img data-path="${esc(p.path)}" alt=""><div class="bar b"><button class="btn" data-p ${i === 0 ? 'disabled' : ''}>‹ Prev</button>${p.tool_id && i > 0 ? '<button class="btn" data-main>Make main photo</button>' : ''}<button class="btn" data-n ${i === list.length - 1 ? 'disabled' : ''}>Next ›</button></div>`;
+    v.innerHTML = `<div class="bar"><button class="btn sm" data-x>Close</button><span style="color:#fff;align-self:center">${i + 1} / ${list.length}</span>${lookOnly ? '<span style="width:62px"></span>' : '<button class="btn sm" data-del>Delete</button>'}</div>
+      <img data-path="${esc(p.path)}" alt=""><div class="bar b"><button class="btn" data-p ${i === 0 ? 'disabled' : ''}>‹ Prev</button>${!lookOnly && (p.tool_id || p.shop_item_id) && i > 0 ? '<button class="btn" data-main>Make main photo</button>' : ''}<button class="btn" data-n ${i === list.length - 1 ? 'disabled' : ''}>Next ›</button></div>`;
     $('[data-x]', v).onclick = () => v.remove();
     $('[data-p]', v).onclick = () => { i--; show(); };
     $('[data-n]', v).onclick = () => { i++; show(); };
     const mb = $('[data-main]', v); if (mb) mb.onclick = async () => {
       mb.disabled = true;
-      try { putLocal('tool_photos', await run(sb.from('tool_photos').update({ sort: list[0].sort - 1 }).eq('id', p.id).select().single())); } catch { mb.disabled = false; return; }
+      try { putLocal(photoTable(p), await run(sb.from(photoTable(p)).update({ sort: list[0].sort - 1 }).eq('id', p.id).select().single())); } catch { mb.disabled = false; return; }
       v.remove(); toast('Main photo changed'); rerender();
     };
-    $('[data-del]', v).onclick = async () => {
+    if (!lookOnly) $('[data-del]', v).onclick = async () => {
       if (!confirm('Delete this photo?')) return;
       await sb.storage.from('photos').remove([p.path, p.thumb_path]);
       await run(sb.from(photoTable(p)).delete().eq('id', p.id));
@@ -1116,7 +1124,7 @@ function groupByPlace(list) {
 }
 
 // ---- each person's Home settings ----
-const SECTIONS = [['doors', 'Doors'], ['scenes', 'Scenes'], ['glance', 'At a glance & weather'], ['cameras', 'Cameras'], ['tools', 'Tools on loan'], ['boxes', 'Recent boxes']];
+const SECTIONS = [['doors', 'Doors'], ['scenes', 'Scenes'], ['glance', 'At a glance & weather'], ['cameras', 'Cameras'], ['shop', 'Shopping list'], ['tools', 'Tools on loan'], ['boxes', 'Recent boxes']];
 const GLANCE_MAX = 16;
 // a camera's own motion / person / tamper sensors: not useful as an At a glance reading
 const isCamSensor = d => ['ring', 'tapo_control'].includes(d.platform) || (!!d.device_name && (S.devices || []).some(c => c.kind === 'camera' && c.device_name === d.device_name));
@@ -2088,6 +2096,8 @@ function viewHomeDash() {
       } else if (s.key === 'cameras' && canCams()) {
         const list = p.cameras.map(id => S.devices.find(d => d.entity_id === id)).filter(d => d && d.enabled);
         if (list.length) parts.push(`<section class="hsec"><div class="row" style="justify-content:space-between"><div class="lab">Cameras</div><a class="small" href="/cameras">All cameras ›</a></div><div class="cams">${list.map(camTile).join('')}</div></section>`);
+      } else if (s.key === 'shop') {
+        if (shopNeeded().length) parts.push(`<a class="wbtn" href="/shopping"><span style="font-size:24px" aria-hidden="true">🛒</span><span class="grow"><b>Shopping list</b><br><span class="small">${shopSummary()}</span></span><span aria-hidden="true">›</span></a>`);
       } else if (s.key === 'tools') {
         const ls = openLoans();
         if (ls.length) parts.push(`<section class="hsec"><div class="row" style="justify-content:space-between"><div class="lab">Tools on loan</div><a class="small" href="/tools">All tools ›</a></div><div class="card" style="padding:4px 14px"><div class="list">${ls.slice(0, 4).map(l => toolRow(ix.tool.get(l.tool_id))).join('')}</div>${ls.length > 4 ? `<a class="small" style="padding-bottom:8px" href="/tools">+${ls.length - 4} more ›</a>` : ''}</div></section>`);
@@ -2940,6 +2950,7 @@ function viewOrganizer() {
   view().innerHTML = `<div class="search"><input type="search" id="q" placeholder="Search boxes, items and tools…" value="${esc(S.q)}" autocomplete="off" enterkeyhint="search">
     <div class="chips" id="catRow"></div><div class="chips" id="subRow"></div></div>
     <div class="qa"><a class="qbtn primary" href="/scan">${ICON.scan}Scan label</a><a class="qbtn" href="/new">${ICON.add}New box</a><a class="qbtn" href="/labels"><svg viewBox="0 0 24 24"><path d="M6 9V3h12v6M6 18H4v-7h16v7h-2M7 14h10v7H7z"/></svg>Labels</a></div>
+    <a class="wbtn" id="shopLink" href="/shopping"><span style="font-size:24px" aria-hidden="true">🛒</span><span class="grow"><b>Shopping list</b><br><span class="small">${S.shopErr ? 'parts and supplies to buy' : shopSummary()}</span></span><span aria-hidden="true">›</span></a>
     <a class="wbtn" id="toolsLink" href="/tools"><span style="font-size:24px" aria-hidden="true">🔧</span><span class="grow"><b>Tools</b><br><span class="small">${S.toolsErr ? 'lend and track tools' : toolsSummary()}</span></span><span aria-hidden="true">›</span></a>
     <section class="hsec" id="blds"><div class="row" style="justify-content:space-between"><div class="lab">Buildings</div><a class="small" href="/places">All places ›</a></div>
       <div class="grid2">${buildings().map(l => { const sm = placeSummary(l); return `<a class="bld" href="/loc/${esc(l.code)}"><span class="nm">${esc(l.name)}</span><span class="small muted">${esc(sm.text || ' ')}</span><span class="count" style="align-self:flex-start">${plural(sm.boxes, 'box')}</span></a>`; }).join('')}</div></section>
@@ -2961,7 +2972,7 @@ function viewOrganizer() {
 }
 function results() {
   const toks = norm(S.q).split(/\s+/).filter(Boolean);
-  for (const id of ['#blds', '#toolsLink']) { const bl = $(id); if (bl) bl.hidden = !!(toks.length || S.cat); }
+  for (const id of ['#blds', '#toolsLink', '#shopLink']) { const bl = $(id); if (bl) bl.hidden = !!(toks.length || S.cat); }
   const tl = toks.length && !S.cat ? toolMatches(toks) : [];
   let boxes = S.boxes.filter(b => S.sub ? b.category_id === S.sub : !S.cat || inCat(b, S.cat));
   let out;
@@ -3125,7 +3136,12 @@ function editItem(it, b, rerender) {
     <label class="f">Quantity<input id="eQty" type="number" min="0" inputmode="numeric" value="${it.qty}"></label>
     <label class="f">Notes<input id="eNotes" value="${esc(it.notes)}" placeholder="Size, color, condition…"></label>
     <label class="f">In box<select id="eBox">${[...S.boxes, ...(b.destroyed_at ? [b] : [])].sort((x, y) => x.code.localeCompare(y.code, undefined, { numeric: true })).map(x => `<option value="${x.id}" ${x.id === b.id ? 'selected' : ''}>${esc(x.code)} — ${esc(x.title)}</option>`).join('')}</select></label>
-    <div class="row"><button class="btn primary grow" id="eSave">Save</button><button class="btn danger" id="eDel">Remove</button></div>`);
+    <div class="row"><button class="btn primary grow" id="eSave">Save</button><button class="btn danger" id="eDel">Remove</button></div>${S.shopErr ? '' : '<button class="btn" id="eShop">🛒 Add to shopping list</button>'}`);
+  const es = $('#eShop', s); if (es) es.onclick = () => {
+    const name = $('#eName', s).value.trim() || it.name, had = S.shop_items.find(x => norm(x.name) === norm(name));
+    if (had) { setShop(had, addPatch()); closeSheet(); toast(`${had.name} is on the shopping list`); return; }
+    shopSheet(null, { name, details: $('#eNotes', s).value.trim(), box_id: b.id, stay: true });
+  };
   $('#eSave', s).onclick = async () => {
     const patch = { name: $('#eName', s).value.trim() || it.name, qty: Math.max(0, parseInt($('#eQty', s).value) || 0), notes: $('#eNotes', s).value.trim(), box_id: $('#eBox', s).value };
     const row = await run(sb.from('items').update(patch).eq('id', it.id).select().single());
@@ -3390,28 +3406,36 @@ function nextToolCode() {
   const n = Math.max(0, ...S.tools.map(t => +(t.code.match(/^TOOL-(\d+)$/)?.[1] || 0))) + 1;
   return `TOOL-${String(n).padStart(2, '0')}`;
 }
-// add or edit a tool
-function toolSheet(t = null, code = '') {
-  const s = sheet(`<h3>${t ? 'Edit tool' : 'Add a tool'}</h3>
-    <label class="f">Name<input id="tName" value="${esc(t?.name || '')}" placeholder="e.g. Stihl chainsaw" autocomplete="off"></label>
-    <label class="f">Where it belongs<select id="tHome"><option value="">Not set</option><optgroup label="Places">${locOptions(t?.location_id || '').replace(/value="/g, 'value="loc:')}</optgroup>
-      <optgroup label="Boxes">${[...S.boxes].sort((a, b) => a.code.localeCompare(b.code, undefined, { numeric: true })).map(b => `<option value="box:${b.id}" ${t?.box_id === b.id ? 'selected' : ''}>${esc(b.code)} — ${esc(b.title)}</option>`).join('')}</optgroup></select></label>
-    <div id="tLvl"></div>
-    <label class="f">Notes<input id="tNotes" value="${esc(t?.notes || '')}" placeholder="Serial number, what goes with it…"></label>
-    ${t ? '<p class="small muted" style="margin:0">Add or change photos on the tool\'s page.</p>' : photoPick('Add photos (optional)', true)}
-    <button class="btn primary" id="tSave">${t ? 'Save' : 'Add tool'}</button>`);
-  let lvl = t?.level || null;
+// "where it belongs" picker (a place with its level, or a box), for tools and shopping items
+function homeField(r, label) {
+  return `<label class="f">${label}<select id="tHome"><option value="">Not set</option><optgroup label="Places">${locOptions(r?.location_id || '').replace(/value="/g, 'value="loc:')}</optgroup>
+      <optgroup label="Boxes">${[...S.boxes].sort((a, b) => a.code.localeCompare(b.code, undefined, { numeric: true })).map(b => `<option value="box:${b.id}" ${r?.box_id === b.id ? 'selected' : ''}>${esc(b.code)} — ${esc(b.title)}</option>`).join('')}</optgroup></select></label>
+    <div id="tLvl"></div>`;
+}
+function wireHome(s, r) {
+  let lvl = r?.level || null;
   const homeLoc = () => { const v = $('#tHome', s).value; return v.startsWith('loc:') ? ix.loc.get(v.slice(4)) : null; };
   const drawLvl = () => {
     const l = homeLoc(), n = levelsOf(l); if (n <= 1) lvl = null;
     $('#tLvl', s).innerHTML = n > 1 ? `<div class="lab" style="margin-bottom:6px">Level (1 = bottom)</div>${levelButtons(n, lvl)}` : '';
     $$('[data-lvl]', s).forEach(b => b.onclick = () => { lvl = +b.dataset.lvl; drawLvl(); });
   };
-  $('#tHome', s).onchange = () => { lvl = null; drawLvl(); }; drawLvl(); if (!t) wirePhotoPick(s);
+  $('#tHome', s).onchange = () => { lvl = null; drawLvl(); }; drawLvl();
+  return () => { const v = $('#tHome', s).value; return { location_id: v.startsWith('loc:') ? v.slice(4) : null, box_id: v.startsWith('box:') ? v.slice(4) : null, level: lvl }; };
+}
+// add or edit a tool
+function toolSheet(t = null, code = '') {
+  const s = sheet(`<h3>${t ? 'Edit tool' : 'Add a tool'}</h3>
+    <label class="f">Name<input id="tName" value="${esc(t?.name || '')}" placeholder="e.g. Stihl chainsaw" autocomplete="off"></label>
+    ${homeField(t, 'Where it belongs')}
+    <label class="f">Notes<input id="tNotes" value="${esc(t?.notes || '')}" placeholder="Serial number, what goes with it…"></label>
+    ${t ? '<p class="small muted" style="margin:0">Add or change photos on the tool\'s page.</p>' : photoPick('Add photos (optional)', true)}
+    <button class="btn primary" id="tSave">${t ? 'Save' : 'Add tool'}</button>`);
+  const home = wireHome(s, t); if (!t) wirePhotoPick(s);
   $('#tSave', s).onclick = e => busyBtn(e.currentTarget, async () => {
     const name = $('#tName', s).value.trim(); if (!name) return toast('Give the tool a name');
-    const v = $('#tHome', s).value, files = t ? [] : [...$('#tPhoto', s).files];
-    const row = { name, notes: $('#tNotes', s).value.trim(), location_id: v.startsWith('loc:') ? v.slice(4) : null, box_id: v.startsWith('box:') ? v.slice(4) : null, level: lvl };
+    const files = t ? [] : [...$('#tPhoto', s).files];
+    const row = { name, notes: $('#tNotes', s).value.trim(), ...home() };
     const saved = await run(t ? sb.from('tools').update(row).eq('id', t.id).select().single() : sb.from('tools').insert({ ...row, code: code || nextToolCode() }).select().single());
     putLocal('tools', saved);
     if (files.length) await uploadPhotos(files, { tool_id: saved.id });
@@ -3512,6 +3536,234 @@ function viewTool(code) {
     S.tool_loans = S.tool_loans.filter(x => x.tool_id !== t.id); S.tool_photos = S.tool_photos.filter(x => x.tool_id !== t.id); dropLocal('tools', t.id); toast('Deleted'); go('/tools', true);
   }));
   hydrate(view());
+}
+
+// ---------- SHOPPING LIST (needs supabase/026_shopping.sql) ----------
+// Works with no signal: the list and its photos are kept on the phone, and ticks made offline are sent later.
+const shopLink = code => `${base()}/s/${code}`;
+const SHOP_TYPES = ['Screws & fasteners', 'Electrical', 'Plumbing', 'Paint & glue', 'Oil & fluids', 'Filters', 'Lumber', 'Household'];
+const shopPhotos = x => ix.photosByShop.get(x.id) || [];
+const byName = (a, b) => a.name.localeCompare(b.name, undefined, { numeric: true });
+const shopNeeded = () => S.shop_items.filter(x => x.need);
+const shopSummary = () => { const n = shopNeeded().filter(x => !x.in_cart).length; return n ? `${plural(n, 'thing')} to buy` : 'nothing to buy'; };
+const store = { get(k, d) { try { return JSON.parse(localStorage.getItem(k)) ?? d; } catch { return d; } }, set(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch {} }, del(k) { try { localStorage.removeItem(k); } catch {} } };
+const shopSnap = () => store.get('shopSnap', null);
+const shopQueue = () => store.get('shopQueue', {});
+function clearShopPhone() { store.del('shopSnap'); store.del('shopQueue'); try { caches.delete('shop-photos'); } catch {} }
+
+async function fetchPaged(table) {
+  const data = [];
+  for (let from = 0; ; from += 1000) {
+    const r = await sb.from(table).select('*').order('created_at').order('id').range(from, from + 999);
+    if (r.error) return r; data.push(...r.data); if (r.data.length < 1000) return { data };
+  }
+}
+async function loadShop() {
+  if (shopSnap() && shopSnap().email !== S.email) clearShopPhone();   // someone else signed in on this phone
+  await flushShop();
+  const [i, p] = await Promise.all([fetchPaged('shop_items'), fetchPaged('shop_photos')]);
+  const e = i.error || p.error;
+  if (e && S.shopLoaded) return;   // a dropped connection: keep what's on screen
+  S.shopErr = e ? (/schema cache|does not exist/i.test(e.message) ? 'setup' : e.message) : '';
+  if (e) return;
+  S.shopLoaded = true;
+  const q = shopQueue();
+  S.shop_items = i.data.map(x => q[x.id] ? { ...x, ...q[x.id] } : x); S.shop_photos = p.data;
+}
+// keep the current list and its photos on this phone
+function keepShop() {
+  if (S.shopErr || !S.email || S.offline && !S.me) return;
+  const items = shopNeeded(), ids = new Set(items.map(x => x.id)), photos = S.shop_photos.filter(p => ids.has(p.shop_item_id));
+  const old = shopSnap();
+  store.set('shopSnap', { email: S.email, name: S.me?.name || '', at: S.offline ? old?.at : Date.now(), items, photos });
+  if (!S.offline) keepShopPhotos(photos).catch(e => console.warn(e));
+}
+let keeping = null;
+async function keepShopPhotos(photos) {
+  if (!('caches' in window) || keeping) return; keeping = true;
+  try {
+    const c = await caches.open('shop-photos'), want = new Set(photos.flatMap(p => [p.thumb_path, p.path]));
+    const have = new Set((await c.keys()).map(r => decodeURIComponent(new URL(r.url).pathname.slice('/_shop/'.length))));
+    for (const h of have) if (!want.has(h)) await c.delete(`/_shop/${h}`);
+    const need = [...want].filter(w => !have.has(w));
+    for (let i = 0; i < need.length; i += 50) {
+      const { data } = await sb.storage.from('photos').createSignedUrls(need.slice(i, i + 50), 3600);
+      for (const d of data || []) if (d.signedUrl) { const r = await fetch(d.signedUrl); if (r.ok) await c.put(`/_shop/${d.path}`, r); }
+    }
+  } finally { keeping = null; }
+}
+async function hydrateOffline(imgs) {
+  if (!('caches' in window)) return;
+  const c = await caches.open('shop-photos');
+  for (const i of imgs) { const r = await c.match(`/_shop/${i.dataset.path}`); if (r) { i.onload = () => URL.revokeObjectURL(i.src); i.src = URL.createObjectURL(await r.blob()); } }
+}
+// Change need / in_cart / qty right away on screen, then send it; if there's no signal it waits on the phone.
+function setShop(x, patch) {
+  if (!ix.shop.has(x.id)) return toast('That item was deleted');
+  const q = shopQueue(); q[x.id] = { ...q[x.id], ...patch }; store.set('shopQueue', q);
+  putLocal('shop_items', { ...ix.shop.get(x.id), ...patch }); keepShop();
+  return flushShop();
+}
+let flushing = null;
+function flushShop() { return flushing ||= doFlush().finally(() => { flushing = null; }); }
+async function doFlush() {
+  if (S.offline) return;
+  const skip = new Set();
+  for (;;) {
+    const id = Object.keys(shopQueue()).find(k => !skip.has(k)); if (!id) return;
+    const patch = shopQueue()[id], sent = JSON.stringify(patch);
+    const { error, status } = await sb.from('shop_items').update(patch).eq('id', id);
+    if (error && (!status || status >= 500 || [401, 408, 429].includes(status) || !navigator.onLine)) { skip.add(id); continue; }   // try again later
+    if (error) toast(error.message, 4000);
+    const q = shopQueue(); if (JSON.stringify(q[id]) === sent) { delete q[id]; store.set('shopQueue', q); }
+  }
+}
+const addPatch = (qty) => ({ need: true, in_cart: false, added_by: S.email, added_at: new Date().toISOString(), ...(qty == null ? {} : { qty }) });
+
+function startOffline() {
+  const k = shopSnap(); if (!k || S.me && !S.offline) return;
+  const q = shopQueue();
+  Object.assign(S, { offline: true, email: k.email, me: { email: k.email, name: k.name }, shop_items: k.items.map(x => ({ ...x, ...q[x.id] })), shop_photos: k.photos, shopErr: '' });
+  reindex(); $('#top').hidden = false; $('#tabs').hidden = true; render();
+}
+window.addEventListener('online', () => { if (S.offline) location.reload(); else if (S.me) flushShop(); });
+
+const shopSub = x => [x.details, x.qty && `Qty: ${x.qty}`].filter(Boolean).join(' · ');
+const shopThumb = x => { const p = shopPhotos(x)[0]; return p ? `<button class="shopimg" data-pic="${x.id}" aria-label="Photos of ${esc(x.name)}"><img class="thumb" data-path="${esc(p.thumb_path)}" alt=""></button>` : '<div class="thumb shopimg">🛒</div>'; };
+function shopListRow(x) {
+  return `<div class="shoprow${x.in_cart ? ' got' : ''}">${shopThumb(x)}
+    <${S.offline ? 'div' : `a href="/s/${esc(x.code)}"`} class="grow shoptx"><b>${esc(x.name)}</b>${x.details ? `<span class="small">${esc(x.details)}</span>` : ''}${x.qty ? `<span class="small"><b>Get: ${esc(x.qty)}</b></span>` : ''}</${S.offline ? 'div' : 'a'}>
+    <button class="tick" role="checkbox" aria-checked="${x.in_cart}" data-tick="${x.id}" aria-label="Got ${esc(x.name)}">✓</button></div>`;
+}
+function wireShopPics(root) { $$('[data-pic]', root).forEach(b => b.onclick = () => openViewer(shopPhotos(ix.shop.get(b.dataset.pic)), 0, null, true)); }
+function shopMatches(toks) { return S.shop_items.filter(x => { const hay = norm([x.code, x.name, x.details, x.type, x.store].join(' ')); return toks.every(t => hay.includes(t)); }); }
+function shopNotReady() {
+  if (!S.shopErr) return false;
+  view().innerHTML = S.shopErr === 'setup' ? '<div class="card"><h2>One setup step left</h2><p class="small" style="margin:0">Run <b>supabase/026_shopping.sql</b> in the Supabase SQL Editor, then tap Check again.</p><button class="btn primary" id="sRetry">Check again</button></div>'
+    : `<div class="card">Couldn't load the shopping list: ${esc(S.shopErr)}<button class="btn" id="sRetry">Try again</button></div>`;
+  $('#sRetry').onclick = async () => { await loadShop(); reindex(); render(); };
+  return true;
+}
+let shopQ = '', shopType = '';
+function viewShopping() {
+  header('Shopping list', { backBtn: !S.offline }); if (!S.offline) tabs('org');
+  if (shopNotReady()) return;
+  view().innerHTML = `${S.offline ? `<div class="banner">No connection. This is the list saved on your phone ${esc(relTime(new Date(shopSnap()?.at || Date.now()).toISOString()))}. You can still tick things off.</div><button class="btn" id="sAgain">Try to reconnect</button>`
+    : `<div class="qa"><a class="qbtn primary" href="/scan?shop=1">${ICON.scan}Scan to add</a><button class="qbtn" id="sNew">${ICON.add}New item</button><button class="qbtn" id="sSend"><svg viewBox="0 0 24 24"><path d="M12 15V4M8 8l4-4 4 4M5 12v8h14v-8"/></svg>Send list</button></div>`}
+    <div id="sl" style="display:flex;flex-direction:column;gap:14px"></div>
+    ${S.offline ? '' : `<section class="hsec" id="saved"><div class="lab">My saved items</div><input type="search" id="sq" placeholder="Search by name, size or type…" value="${esc(shopQ)}" autocomplete="off"><div class="chips" id="sty"></div><div class="card" style="padding:4px 14px"><div class="list" id="sv"></div></div></section>`}`;
+  const drawList = () => {
+    const el = $('#sl'); if (!el) return;
+    const todo = shopNeeded().filter(x => !x.in_cart), got = shopNeeded().filter(x => x.in_cart).sort(byName);
+    const stores = [...new Set(todo.map(x => x.store.trim()))].sort((a, b) => !a - !b || a.localeCompare(b));
+    el.innerHTML = `${stores.map(st => { const xs = todo.filter(x => x.store.trim() === st).sort((a, b) => a.type.localeCompare(b.type) || byName(a, b)); return `<div class="card" style="padding:10px 14px 4px"><h2>${esc(st || (stores.length > 1 ? 'Any store' : 'To buy'))} <span class="count">${xs.length}</span></h2><div class="list">${xs.map(shopListRow).join('')}</div></div>`; }).join('')
+      || `<div class="card center muted">${got.length ? "That's everything on the list." : 'Nothing to buy right now.'}</div>`}
+      ${got.length ? `<div class="card" style="padding:10px 14px 12px"><h2>In the cart <span class="count">${got.length}</span></h2><div class="list">${got.map(shopListRow).join('')}</div>${S.offline ? '' : '<button class="btn primary" id="sDone">Done shopping — clear these</button>'}</div>` : ''}`;
+    $$('[data-tick]', el).forEach(b => b.onclick = () => { const x = ix.shop.get(b.dataset.tick); navigator.vibrate?.(30); setShop(x, { in_cart: !x.in_cart }); drawList(); });
+    const dn = $('#sDone', el); if (dn) dn.onclick = () => { got.forEach(x => setShop(x, { need: false, in_cart: false, qty: '', last_bought_on: ymd() })); toast(`${plural(got.length, 'item')} cleared — still saved below`); drawList(); drawSaved(); };
+    wireShopPics(el); hydrate(el);
+  };
+  const drawSaved = () => {
+    const el = $('#sv'); if (!el) return;
+    $('#saved').hidden = !S.shop_items.length;
+    const types = [...new Set(S.shop_items.map(x => x.type).filter(Boolean))].sort((a, b) => a.localeCompare(b));
+    if (!types.includes(shopType)) shopType = '';
+    $('#sty').innerHTML = types.length ? [['', 'All'], ...types.map(t => [t, t])].map(([v, l]) => `<button class="chip" data-ty="${esc(v)}" aria-pressed="${shopType === v}">${esc(l)}</button>`).join('') : '';
+    $$('#sty [data-ty]').forEach(b => b.onclick = () => { shopType = b.dataset.ty; drawSaved(); });
+    const list = shopMatches(norm(shopQ).split(/\s+/).filter(Boolean)).filter(x => !shopType || x.type === shopType).sort(byName);
+    el.innerHTML = list.map(x => `<div class="shoprow">${shopThumb(x)}<a href="/s/${esc(x.code)}" class="grow shoptx"><b>${esc(x.name)}</b><span class="small muted">${esc([x.details, x.type].filter(Boolean).join(' · ') || x.code)}</span></a><button class="btn sm${x.need ? '' : ' primary'}" data-need="${x.id}">${x.need ? '✓ On list' : '＋ Add'}</button></div>`).join('') || '<p class="muted small">Nothing matches.</p>';
+    $$('[data-need]', el).forEach(b => b.onclick = () => { const x = ix.shop.get(b.dataset.need); setShop(x, x.need ? { need: false, in_cart: false, qty: '' } : addPatch()); drawList(); drawSaved(); });
+    wireShopPics(el); hydrate(el);
+  };
+  drawList(); drawSaved();
+  if (S.offline) { $('#sAgain').onclick = () => location.reload(); return; }
+  $('#sq').oninput = e => { shopQ = e.target.value; drawSaved(); };
+  $('#sNew').onclick = () => shopSheet();
+  $('#sSend').onclick = async () => {
+    const xs = shopNeeded().filter(x => !x.in_cart).sort((a, b) => a.store.localeCompare(b.store) || byName(a, b)); if (!xs.length) return toast('Nothing on the list to send');
+    const text = `Shopping list:\n${xs.map(x => `• ${x.name}${shopSub(x) ? ` (${shopSub(x)})` : ''}${x.store ? ` — ${x.store}` : ''}`).join('\n')}`;
+    try { if (navigator.share) await navigator.share({ text }); else { await navigator.clipboard.writeText(text); toast('List copied'); } } catch (e) { if (e.name !== 'AbortError') prompt('Copy the list:', text); }
+  };
+  // someone else may be adding or ticking: refresh every 20 s
+  const seen = () => JSON.stringify([S.shop_items, S.shop_photos]);
+  const t = setInterval(async () => { if (document.visibilityState !== 'visible' || $('#sheet') || $('#viewer')) return; const was = seen(); try { await loadShop(); } catch { return; } reindex(); if (seen() !== was && !$('#sheet') && !$('#viewer')) { drawList(); drawSaved(); } keepShop(); }, 20e3);
+  S.cleanup = () => clearInterval(t);
+}
+function nextShopCode() {
+  const n = Math.max(0, ...S.shop_items.map(x => +(x.code.match(/^SUP-(\d+)$/)?.[1] || 0))) + 1;
+  return `SUP-${String(n).padStart(2, '0')}`;
+}
+// add or edit an item; pre fills a new one (from a box's contents, or a pre-printed label)
+function shopSheet(x = null, pre = {}) {
+  const r = x || pre, isNew = !x;
+  const types = [...new Set([...SHOP_TYPES, ...S.shop_items.map(i => i.type).filter(Boolean)])], stores = [...new Set(S.shop_items.map(i => i.store).filter(Boolean))].sort();
+  const s = sheet(`<h3>${x ? 'Edit item' : 'New shopping item'}</h3>
+    ${isNew ? photoPick('Take or add photos', true) : ''}
+    <label class="f">What is it<input id="sName" value="${esc(r.name || '')}" placeholder="e.g. Deck screws" autocomplete="off"></label>
+    <label class="f">Size, brand or part number<input id="sDet" value="${esc(r.details || '')}" placeholder="e.g. #9 x 3 in, star drive" autocomplete="off"></label>
+    <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px"><label class="f">Get how many<input id="sQty" value="${esc(r.qty || '')}" placeholder="e.g. 2 boxes" autocomplete="off"></label>
+    <label class="f">Store<input id="sStore" list="sStores" value="${esc(r.store || '')}" placeholder="Any" autocomplete="off"></label></div><datalist id="sStores">${stores.map(v => `<option value="${esc(v)}">`).join('')}</datalist>
+    <label class="f">Type<input id="sType" value="${esc(r.type || '')}" placeholder="Pick one or type your own" autocomplete="off"></label>
+    <div class="chips" id="sTypes" style="flex-wrap:wrap">${types.map(t => `<button type="button" class="chip" data-t="${esc(t)}" aria-pressed="${r.type === t}">${esc(t)}</button>`).join('')}</div>
+    ${homeField(r, 'Where I keep it (optional)')}
+    <label class="chk"><input type="checkbox" id="sNeed" ${isNew || x.need ? 'checked' : ''}> On the shopping list now</label>
+    <label class="chk"><input type="checkbox" id="sLab" ${r.want_label ? 'checked' : ''}> I want a QR label for it</label>
+    <button class="btn primary" id="sSave">${x ? 'Save' : 'Add item'}</button>`);
+  const home = wireHome(s, r); if (isNew) wirePhotoPick(s);
+  const ty = $('#sType', s), mark = () => $$('[data-t]', s).forEach(b => b.setAttribute('aria-pressed', b.dataset.t === ty.value.trim()));
+  ty.oninput = mark; $$('[data-t]', s).forEach(b => b.onclick = () => { ty.value = ty.value === b.dataset.t ? '' : b.dataset.t; mark(); });
+  $('#sSave', s).onclick = e => busyBtn(e.currentTarget, async () => {
+    const v = id => $(id, s).value.trim(), name = v('#sName'), need = $('#sNeed', s).checked, files = isNew ? [...$('#tPhoto', s).files] : [];
+    if (!name) return toast('Say what it is');
+    const row = { name, details: v('#sDet'), qty: v('#sQty'), store: v('#sStore'), type: v('#sType'), want_label: $('#sLab', s).checked, ...home() };
+    const same = isNew && !pre.code && S.shop_items.find(i => norm(i.name) === norm(name) && norm(i.details) === norm(row.details));
+    if (same && confirm(`${same.name} is already saved. Put that one on the list instead?`)) { setShop(same, addPatch(row.qty || same.qty)); closeSheet(); toast(`${same.name} is on the list`); return go(`/s/${same.code}`); }
+    if (need && !x?.need) Object.assign(row, addPatch()); else if (!need) Object.assign(row, { need: false, in_cart: false });
+    await flushShop();
+    const saved = await run(x ? sb.from('shop_items').update(row).eq('id', x.id).select().single() : sb.from('shop_items').insert({ ...row, code: pre.code || nextShopCode() }).select().single());
+    putLocal('shop_items', saved);
+    if (files.length) await uploadPhotos(files, { shop_item_id: saved.id });
+    keepShop(); closeSheet(); toast(x ? 'Saved' : need ? `${saved.name} is on the list` : `${saved.name} saved`);
+    if (x || pre.stay) render(); else if (pre.code) go(`/s/${saved.code}`, true); else if (location.pathname === '/shopping') render(); else go('/shopping');
+  });
+}
+function viewShopItem(code) {
+  code = cleanCode(code); tabs('org');
+  const x = ix.shopByCode.get(code);
+  header(x ? x.name : code, { backBtn: true });
+  if (shopNotReady()) return;
+  if (!x) {
+    view().innerHTML = `<div class="card center"><h2 style="justify-content:center">No item ${esc(code)} yet</h2><p class="muted" style="margin:0">This label hasn't been set up.</p><button class="btn primary" id="sMk">Set up ${esc(code)}</button></div>`;
+    $('#sMk').onclick = () => shopSheet(null, { code, want_label: true }); return;
+  }
+  const pics = shopPhotos(x), again = () => viewShopItem(code);
+  view().innerHTML = `<div class="card">${x.need ? `<h2>✓ On the shopping list</h2>${x.in_cart ? '<div class="small">Ticked off, in the cart.</div>' : ''}` : ''}
+      <label class="f">Get how many<input id="iQty" value="${esc(x.qty)}" placeholder="e.g. 2 boxes" autocomplete="off"></label>
+      ${x.need ? '<button class="btn" id="iOff">Take off the list</button>' : '<button class="btn primary" id="iAdd">Add to shopping list</button>'}
+      <a class="small" href="/shopping">Open the shopping list ›</a></div>
+    ${pics[0] ? `<button data-photo="0" style="border:0;padding:0;background:none;cursor:pointer" aria-label="Open main photo"><img data-path="${esc(pics[0].path)}" alt="${esc(x.name)}" style="border-radius:var(--r);width:100%;max-height:44vh;object-fit:cover"></button>` : ''}
+    <div class="photos">${pics.slice(1).map((p, n) => `<button data-photo="${n + 1}"><img data-path="${esc(p.thumb_path)}" alt="Photo ${n + 2}"></button>`).join('')}<label class="add" style="aspect-ratio:1;border-radius:10px;cursor:pointer;text-align:center">＋ Add photo<input type="file" id="shopPhotos" accept="image/*" multiple hidden></label></div>
+    <div class="card"><h2>Details <button class="btn sm" id="iEdit">Edit</button></h2>${[['Size, brand or part number', x.details], ['Type', x.type], ['Store', x.store], ['Where I keep it', toolHome(x)], ['Last bought', x.last_bought_on && fmtDate(dayOf(x.last_bought_on))]].filter(r => r[1]).map(([l, v]) => `<div><span class="lab">${l}</span><br>${esc(v)}</div>`).join('') || '<span class="muted small">Tap Edit to add the size, type or store.</span>'}</div>
+    ${labelCard('shop', x)}
+    <button class="btn danger" id="iDel">Delete this item</button>`;
+  $('#iQty').onchange = e => { setShop(x, { qty: e.target.value.trim() }); if (x.need) toast('Saved'); };
+  const ad = $('#iAdd'); if (ad) ad.onclick = () => { setShop(x, addPatch($('#iQty').value.trim())); toast(`${x.name} is on the list`); again(); };
+  const of = $('#iOff'); if (of) of.onclick = () => { setShop(x, { need: false, in_cart: false, qty: '' }); toast('Taken off the list'); again(); };
+  $('#iEdit').onclick = () => shopSheet(ix.shop.get(x.id));
+  $('#toggleLabel').onclick = async () => { putLocal('shop_items', { ...ix.shop.get(x.id), labeled: (await run(sb.from('shop_items').update({ labeled: !x.labeled }).eq('id', x.id).select().single())).labeled }); again(); };
+  wireCopy(view()); wirePhotos(view(), pics, { shop_item_id: x.id }, () => { keepShop(); again(); });
+  $('#iDel').onclick = e => busyBtn(e.currentTarget, async () => {
+    if (!confirm(`Delete ${x.name} and its photos? This can't be undone.`)) return;
+    await run(sb.from('shop_items').delete().eq('id', x.id));
+    await dropToolPhotos(pics.map(p => ({ photo_path: p.path, thumb_path: p.thumb_path })));
+    const q = shopQueue(); delete q[x.id]; store.set('shopQueue', q);
+    S.shop_photos = S.shop_photos.filter(p => p.shop_item_id !== x.id); dropLocal('shop_items', x.id); keepShop(); toast('Deleted'); go('/shopping', true);
+  });
+  hydrate(view());
+}
+function shopCsv() {
+  downloadCsv(`shopping-items-${ymd()}.csv`, [['Code', 'Item', 'Size / part number', 'Type', 'Store', 'On the list', 'Get', 'Kept at', 'Last bought'],
+    ...[...S.shop_items].sort(byName).map(x => [x.code, x.name, x.details, x.type, x.store, x.need ? 'yes' : '', x.qty, toolHome(x), x.last_bought_on])]);
 }
 
 // ---------- NEW BOX / NEW PLACE ----------
@@ -3636,11 +3888,12 @@ function viewNewLoc(params) {
 function parseScan(text) {
   text = String(text || '').trim();
   let m;
-  try { const u = new URL(text); m = u.pathname.match(/\/(b|loc|t)\/([A-Za-z0-9-]+)/); if (m) return { type: { b: 'box', loc: 'loc', t: 'tool' }[m[1]], code: cleanCode(m[2]) }; } catch {}
+  try { const u = new URL(text); m = u.pathname.match(/\/(b|loc|t|s)\/([A-Za-z0-9-]+)/); if (m) return { type: { b: 'box', loc: 'loc', t: 'tool', s: 'shop' }[m[1]], code: cleanCode(m[2]) }; } catch {}
   const code = cleanCode(text);
   if (ix.boxByCode.has(code)) return { type: 'box', code };
   if (ix.locByCode.has(code)) return { type: 'loc', code };
   if (ix.toolByCode.has(code)) return { type: 'tool', code };
+  if (ix.shopByCode.has(code)) return { type: 'shop', code };
   return code ? { type: 'unknown', code } : null;
 }
 function viewScan(params) {
@@ -3648,9 +3901,10 @@ function viewScan(params) {
   let to = ix.locByCode.get(cleanCode(params.get('to') || ''));
   const forBox = ix.boxByCode.get(cleanCode(params.get('box') || ''));
   let lvl = parseInt(params.get('level')) || null;
-  header(to ? 'Scan boxes onto shelf' : forBox ? `Scan a shelf for ${forBox.code}` : 'Scan a label', { backBtn: !!(to || forBox) });
-  const banner = () => to ? `Putting boxes on <b>${esc(locText(to.id))}</b>. ${levelsOf(to) > 1 ? 'Tap the level, then scan each box.' : 'Scan each box label; they move here one after another.'}`
-    : forBox ? `Scan the shelf where <b>${esc(forBox.code)}</b> is going.` : 'Point at a box, shelf or tool label.';
+  const shop = params.get('shop') === '1';
+  header(shop ? 'Scan to shopping list' : to ? 'Scan boxes onto shelf' : forBox ? `Scan a shelf for ${forBox.code}` : 'Scan a label', { backBtn: !!(to || forBox || shop) });
+  const banner = () => shop ? 'Scan the label of each thing you need. It goes on the list right away.' : to ? `Putting boxes on <b>${esc(locText(to.id))}</b>. ${levelsOf(to) > 1 ? 'Tap the level, then scan each box.' : 'Scan each box label; they move here one after another.'}`
+    : forBox ? `Scan the shelf where <b>${esc(forBox.code)}</b> is going.` : 'Point at a box, shelf, tool or shopping label.';
   const drawLvls = () => {
     const w = $('#scanLvls'); if (!w) return;
     if (!to || levelsOf(to) <= 1) { w.innerHTML = ''; return; }
@@ -3661,6 +3915,7 @@ function viewScan(params) {
     <div class="scanner"><video id="vid" playsinline muted></video><div class="frame"></div></div>
     <div id="camErr" class="card" hidden></div>
     <form class="row" id="manual"><input class="grow" id="mCode" placeholder="Or type a code, e.g. XMAS-07" autocapitalize="characters"><button class="btn">Go</button></form>
+    ${shop ? '<div class="card log" id="log"><div class="lab">Added to the list</div></div><a class="btn primary" href="/shopping">Done</a>' : ''}
     ${to ? '<div class="card log" id="log"><div class="lab">Moved here</div></div><a class="btn primary" id="done" href="/loc/' + esc(to.code) + '">Done</a>' : ''}
     <p class="small muted">Your phone's own camera app works too — scanning a label opens that box, shelf or tool right here.</p>`;
   let last = '', lastAt = 0, stream = null, timer = null, busy = false;
@@ -3671,6 +3926,14 @@ function viewScan(params) {
     last = key; lastAt = Date.now(); busy = true;
     try {
       navigator.vibrate?.(60);
+      if (shop) {
+        const x = ix.shopByCode.get(r.code);
+        if (r.type !== 'shop' && r.type !== 'unknown' || !x && r.type === 'unknown') { toast("That's not a shopping item label"); return; }
+        if (!x) { go(`/s/${r.code}`); return; }
+        if (x.need && !x.in_cart) { toast(`${x.name} is already on the list`); return; }
+        setShop(x, addPatch()); toast(`✓ ${x.name} added`); logLine(`✓ <a href="/s/${esc(x.code)}">${esc(x.name)}</a>`); return;
+      }
+      if (r.type === 'shop') { if (to || forBox) toast("That's a shopping item label"); else go(`/s/${r.code}`); return; }
       if (r.type === 'tool') { if (to || forBox) toast("That's a tool label"); else go(`/t/${r.code}`); return; }
       if (to) {
         if (r.type === 'loc') { const nt = ix.locByCode.get(r.code); if (!nt) { toast(`No shelf ${r.code} yet`); return; } to = nt; lvl = null; history.replaceState(history.state, '', `/scan?to=${to.code}`); $('#banner').innerHTML = banner(); drawLvls(); const d = $('#done'); if (d) d.href = `/loc/${to.code}`; toast(`Now filling ${to.name}`); return; }
@@ -3692,7 +3955,7 @@ function viewScan(params) {
     } finally { busy = false; }
   };
   drawLvls();
-  $('#manual').onsubmit = e => { e.preventDefault(); last = ''; handle($('#mCode').value); $('#mCode').value = ''; };
+  $('#manual').onsubmit = e => { e.preventDefault(); last = ''; const box = $('#mCode'), v = box.value; box.value = ''; handle(v); };
   S.cleanup = () => { clearTimeout(timer); stream?.getTracks().forEach(t => t.stop()); stream = null; };
   (async () => {
     try {
@@ -4063,10 +4326,11 @@ async function viewEmergency() {
 // ---------- MORE / LABELS / CATEGORIES / FAMILY ----------
 function viewMore() {
   header('More'); tabs('more');
-  const unl = S.boxes.filter(b => !b.labeled).length + S.locations.filter(l => l.kind === 'shelf' && !l.labeled).length + S.tools.filter(t => !t.labeled).length;
+  const unl = S.boxes.filter(b => !b.labeled).length + S.locations.filter(l => l.kind === 'shelf' && !l.labeled).length + S.tools.filter(t => !t.labeled).length + S.shop_items.filter(x => x.want_label && !x.labeled).length;
   view().innerHTML = `<div class="card"><div class="lab">Signed in</div><div><b>${esc(S.me.name || S.me.email)}</b> <span class="muted small">${esc(S.me.email)}</span></div></div>
     <div class="card" style="padding:4px 14px"><div class="list">
       <a class="locrow" href="/labels"><span class="nm">Labels to print</span><span class="count">${unl}</span></a>
+      <a class="locrow" href="/shopping"><span class="nm">🛒 Shopping list</span><span class="muted">${S.shopErr ? 'set up' : shopSummary()} ›</span></a>
       <a class="locrow" href="/tools"><span class="nm">🔧 Tools &amp; loans</span><span class="muted">${S.toolsErr ? 'set up' : toolsSummary()} ›</span></a>
       <a class="locrow" href="/categories"><span class="nm">Categories</span><span class="count">${S.categories.length}</span></a>
       ${canUnlock() ? '<a class="locrow" href="#" id="myPin"><span class="nm">🔑 My unlock PIN</span><span class="muted" id="myPinSt">set or change ›</span></a>' : ''}
@@ -4101,6 +4365,7 @@ function viewMore() {
     }
     downloadCsv(`home-organizer-${new Date().toISOString().slice(0, 10)}.csv`, rows);
     if (S.tools.length) setTimeout(toolsCsv, 800);
+    if (S.shop_items.length) setTimeout(shopCsv, 1600);
   };
   $('#refresh').onclick = async () => { await loadAll(); toast('Up to date'); viewMore(); };
   const mp = $('#myPin');
@@ -4113,7 +4378,7 @@ function viewMore() {
     });
     mp.onclick = async e => { e.preventDefault(); if (await setMyPin(has)) viewMore(); };
   }
-  $('#out').onclick = async () => { await sb.auth.signOut(); location.href = '/'; };
+  $('#out').onclick = async () => { clearShopPhone(); await sb.auth.signOut(); location.href = '/'; };
 }
 function downloadCsv(name, rows) {
   const csv = rows.map(r => r.map(v => { const s = String(v ?? ''); return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s; }).join(',')).join('\r\n');
@@ -4126,32 +4391,34 @@ function viewLabels(params) {
   const boxes = S.boxes.filter(b => all || !b.labeled).sort((a, b) => a.code.localeCompare(b.code, undefined, { numeric: true }));
   const locs = S.locations.filter(l => l.kind === 'shelf' && (all || !l.labeled)).sort((a, b) => a.code.localeCompare(b.code, undefined, { numeric: true }));
   const tools = S.tools.filter(t => all || !t.labeled).sort((a, b) => a.code.localeCompare(b.code, undefined, { numeric: true }));
-  const linkOf = (kind, r) => (kind === 'tool' ? toolLink : kind === 'box' ? boxLink : locLink)(r.code);
-  const row = (kind, r) => `<div class="locrow" style="grid-template-columns:1fr auto"><div style="min-width:0"><span class="code">${esc(r.code)}</span> ${esc(kind === 'tool' ? r.name : kind === 'box' ? r.title : locText(r.id))}${r.labeled ? ' <span class="pill">✓ printed</span>' : ''}<div class="small muted" style="word-break:break-all">${esc(linkOf(kind, r))}</div></div>
+  const shop = S.shop_items.filter(x => x.want_label && (all || !x.labeled)).sort((a, b) => a.code.localeCompare(b.code, undefined, { numeric: true }));
+  const linkOf = (kind, r) => linkFor(kind)(r.code);
+  const row = (kind, r) => `<div class="locrow" style="grid-template-columns:1fr auto"><div style="min-width:0"><span class="code">${esc(r.code)}</span> ${esc(kind === 'tool' || kind === 'shop' ? r.name : kind === 'box' ? r.title : locText(r.id))}${r.labeled ? ' <span class="pill">✓ printed</span>' : ''}<div class="small muted" style="word-break:break-all">${esc(linkOf(kind, r))}</div></div>
     <div class="row" style="flex-wrap:nowrap"><button class="btn sm" data-copy="${esc(linkOf(kind, r))}">Copy</button><button class="btn sm" data-done="${kind}:${r.id}">${r.labeled ? 'Undo' : 'Printed'}</button></div></div>`;
   view().innerHTML = `<div class="card"><h2>Printing on the P-touch</h2>
       <p class="small" style="margin:0"><b>One label:</b> Copy the link, then in P-touch Editor choose Insert → QR Code and paste it. Add the code (like XMAS-07) in big text next to it.<br>
       <b>A batch:</b> Download the file below, then in P-touch Editor use <i>File → Database → Connect</i>, pick the file, and link the QR code to the <i>Link</i> column and the text to the <i>Code</i> column. Print all records at once.</p>
-      <button class="btn primary" id="csv">Download label file (${boxes.length + locs.length + tools.length})</button>
+      <button class="btn primary" id="csv">Download label file (${boxes.length + locs.length + tools.length + shop.length})</button>
       <a class="small" href="/labels${all ? '' : '?all=1'}">${all ? 'Show only labels not yet printed' : 'Show all labels, including printed'}</a></div>
     <div class="card" style="padding:10px 14px 4px"><h2>Boxes <span class="count">${boxes.length}</span></h2><div class="list">${boxes.map(b => row('box', b)).join('') || '<p class="muted small">All box labels printed.</p>'}</div></div>
     <div class="card" style="padding:10px 14px 4px"><h2>Shelves <span class="count">${locs.length}</span></h2><div class="list">${locs.map(l => row('loc', l)).join('') || '<p class="muted small">All shelf labels printed.</p>'}</div></div>
     ${S.tools.length ? `<div class="card" style="padding:10px 14px 4px"><h2>Tools <span class="count">${tools.length}</span></h2><div class="list">${tools.map(t => row('tool', t)).join('') || '<p class="muted small">All tool labels printed.</p>'}</div></div>` : ''}
-    ${boxes.length + locs.length + tools.length && !all ? '<button class="btn" id="allDone">Mark all of these as printed</button>' : ''}`;
+    ${shop.length ? `<div class="card" style="padding:10px 14px 4px"><h2>Shopping items <span class="count">${shop.length}</span></h2><div class="list">${shop.map(x => row('shop', x)).join('')}</div></div>` : ''}
+    ${boxes.length + locs.length + tools.length + shop.length && !all ? '<button class="btn" id="allDone">Mark all of these as printed</button>' : ''}`;
   wireCopy(view());
   $('#csv').onclick = () => downloadCsv('ptouch-labels.csv', [['Code', 'Name', 'Link'],
-    ...boxes.map(b => [b.code, b.title, boxLink(b.code)]), ...locs.map(l => [l.code, locText(l.id), locLink(l.code)]), ...tools.map(t => [t.code, t.name, toolLink(t.code)])]);
+    ...boxes.map(b => [b.code, b.title, boxLink(b.code)]), ...locs.map(l => [l.code, locText(l.id), locLink(l.code)]), ...tools.map(t => [t.code, t.name, toolLink(t.code)]), ...shop.map(x => [x.code, x.name, shopLink(x.code)])]);
   const mark = async (kind, id, val) => {
-    const t = kind === 'tool' ? 'tools' : kind === 'box' ? 'boxes' : 'locations';
+    const t = kind === 'shop' ? 'shop_items' : kind === 'tool' ? 'tools' : kind === 'box' ? 'boxes' : 'locations';
     const r = await run(sb.from(t).update({ labeled: val }).eq('id', id).select().single()); putLocal(t, r);
   };
   $$('[data-done]').forEach(b => b.onclick = async () => {
-    const [kind, id] = b.dataset.done.split(':'); const rec = (kind === 'tool' ? ix.tool : kind === 'box' ? ix.box : ix.loc).get(id);
+    const [kind, id] = b.dataset.done.split(':'); const rec = (kind === 'shop' ? ix.shop : kind === 'tool' ? ix.tool : kind === 'box' ? ix.box : ix.loc).get(id);
     await mark(kind, id, !rec.labeled); viewLabels(params);
   });
   const ad = $('#allDone'); if (ad) ad.onclick = async () => {
-    if (!confirm(`Mark ${boxes.length + locs.length + tools.length} labels as printed?`)) return;
-    for (const b of boxes) await mark('box', b.id, true); for (const l of locs) await mark('loc', l.id, true); for (const t of tools) await mark('tool', t.id, true);
+    if (!confirm(`Mark ${boxes.length + locs.length + tools.length + shop.length} labels as printed?`)) return;
+    for (const b of boxes) await mark('box', b.id, true); for (const l of locs) await mark('loc', l.id, true); for (const t of tools) await mark('tool', t.id, true); for (const x of shop) await mark('shop', x.id, true);
     toast('All marked printed'); viewLabels(params);
   };
 }
@@ -4251,6 +4518,7 @@ function viewFamily() {
 
 // ---------- SIGN IN ----------
 function viewSignIn(mode = 'in', msg = '') {
+  clearTimeout(slowTimer);
   $('#tabs').hidden = true; $('#top').hidden = true;
   const titles = { in: 'Sign in', new: 'First time here? Create your password', reset: 'Reset your password' };
   view().innerHTML = `<div class="signin"><img class="logo" src="/icons/icon-192.png" alt=""><h2>McDonald Home</h2>
@@ -4313,12 +4581,14 @@ function viewNewPassword() {
 }
 
 // ---------- boot ----------
+let slowTimer;
 async function start(session) {
   if (S.recovering || !session || S.startedFor === session.user.email) return;
   S.startedFor = session.user.email;
   S.email = session.user.email.toLowerCase();
   $('#top').hidden = false;
-  try { await loadAll(); } catch (e) { view().innerHTML = `<div class="card">Couldn't load your data: ${esc(e.message)}<button class="btn" onclick="location.reload()">Try again</button></div>`; return; }
+  try { await loadAll(); } catch (e) { clearTimeout(slowTimer); S.startedFor = ''; if (S.offline) return; if (shopSnap()?.email === S.email) return startOffline(); view().innerHTML = `<div class="card">Couldn't load your data: ${esc(e.message)}<button class="btn" onclick="location.reload()">Try again</button></div>`; return; }
+  clearTimeout(slowTimer);
   if (!S.me) {
     const { data: claimed } = await sb.rpc('claim_first_admin');
     if (claimed) { await loadAll(); toast('Welcome! You are the admin.'); return render(); }
@@ -4326,7 +4596,7 @@ async function start(session) {
   if (!S.me) {
     header('McDonald Home'); $('#tabs').hidden = true;
     view().innerHTML = `<div class="card center"><h2 style="justify-content:center">Not on the family list</h2><p class="muted" style="margin:0">${esc(S.email)} hasn't been added yet. Ask whoever runs the app to add you under More → Family members.</p><button class="btn" id="out">Sign out</button></div>`;
-    $('#out').onclick = async () => { await sb.auth.signOut(); location.href = '/'; };
+    $('#out').onclick = async () => { clearShopPhone(); await sb.auth.signOut(); location.href = '/'; };
     return;
   }
   render();
@@ -4340,15 +4610,23 @@ async function boot() {
   }
   sb.auth.onAuthStateChange((ev, session) => {
     if (ev === 'PASSWORD_RECOVERY') return viewNewPassword();
-    if (ev === 'SIGNED_OUT') { S.me = null; S.startedFor = ''; viewSignIn(); }
+    if (ev === 'SIGNED_OUT') { clearShopPhone(); S.me = null; S.startedFor = ''; viewSignIn(); }
     else if (ev === 'SIGNED_IN' && session && !S.me && !S.recovering) setTimeout(() => start(session), 0);
   });
   if (recoveryLink) return viewNewPassword();
-  const { data: { session } } = await sb.auth.getSession();
-  if (session) start(session); else viewSignIn();
+  const saved = shopSnap();
+  if (saved && !navigator.onLine) return startOffline();
+  // weak signal at the store: after a few seconds offer the list saved on this phone
+  if (saved) slowTimer = setTimeout(() => {
+    if (S.me) return;
+    view().innerHTML = '<div class="card center"><h2 style="justify-content:center">Slow connection…</h2><p class="muted" style="margin:0">Still trying. You can use the shopping list saved on this phone.</p><button class="btn primary" id="useSaved">Open saved shopping list</button></div>';
+    $('#useSaved').onclick = startOffline;
+  }, 6000);
+  const { data: { session }, error } = await sb.auth.getSession();
+  if (session) start(session); else if (S.offline) return; else if (error && saved && /fetch|network|retry/i.test(`${error.name} ${error.message}`)) startOffline(); else viewSignIn();
 }
 document.addEventListener('visibilitychange', async () => {
-  if (document.visibilityState !== 'visible' || !S.me || Date.now() - S.loadedAt < 30000) return;
+  if (document.visibilityState !== 'visible' || !S.me || S.offline || Date.now() - S.loadedAt < 30000) return;
   if (document.activeElement?.matches('input,textarea,select') || $('#sheet') || $('#viewer') || location.pathname === '/scan' || location.pathname.startsWith('/tour')) return;
   try { await loadAll(); render(); } catch {}
 });
